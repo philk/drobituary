@@ -28,4 +28,6 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 codesign --force --sign - "$app"
+# macOS keeps showing an old icon until the app itself has a newer date.
+touch "$app"
 echo "Built $PWD/$app"
