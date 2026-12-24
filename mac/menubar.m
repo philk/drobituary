@@ -19,24 +19,58 @@ static DroboMenu *menu;
 - (void)reopened:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply { [self.picks addObject:@(PickOpen)]; }
 @end
 
-static NSImage *symbol(int32_t tone, NSString *says) {
+// The front of a Drobo: three bays, each with its light. Trouble adds a coloured mark, and without news it's faint.
+static NSImage *glyph(int32_t tone, NSString *says) {
     // The same order as drobo.Tone: good, busy, warning, bad, quiet.
-    NSArray<NSString *> *names = @[ @"externaldrive.fill", @"externaldrive.fill.badge.timemachine", @"externaldrive.fill.badge.exclamationmark", @"externaldrive.fill.badge.xmark", @"externaldrive" ];
-    NSUInteger at = tone >= 0 && tone < (int32_t)names.count ? (NSUInteger)tone : 4;
-    NSImage *image = [NSImage imageWithSystemSymbolName:names[at] accessibilityDescription:says] ?: [NSImage imageWithSystemSymbolName:@"externaldrive" accessibilityDescription:says];
-    if (at == 2 || at == 3) {
-        NSColor *mark = at == 2 ? NSColor.systemOrangeColor : NSColor.systemRedColor;
-        NSImageSymbolConfiguration *colours = [NSImageSymbolConfiguration configurationWithPaletteColors:@[ mark, NSColor.labelColor ]];
-        image = [image imageWithSymbolConfiguration:colours];
-        image.template = NO;
-    } else {
-        image.template = YES;
-    }
+    BOOL marked = tone >= 1 && tone <= 3;
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:NO drawingHandler:^BOOL(NSRect all) {
+        NSColor *ink = marked ? NSColor.labelColor : NSColor.blackColor;
+        if (tone < 0 || tone > 3) ink = [ink colorWithAlphaComponent:0.45];
+        NSBezierPath *box = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(1.5, 1.5, 15, 15) xRadius:4 yRadius:4];
+        for (int i = 0; i < 3; i++) {
+            double y = 3.75 + 4 * i;
+            [box appendBezierPath:[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(4, y, 10, 2.5) xRadius:1 yRadius:1]];
+            [box appendBezierPath:[NSBezierPath bezierPathWithRect:NSMakeRect(11, y + 0.5, 2, 1.5)]];
+        }
+        box.windingRule = NSWindingRuleEvenOdd;
+        [ink setFill];
+        [box fill];
+        if (!marked) return YES;
+        NSRect mark = NSMakeRect(9.5, 0, 8.5, 8.5);
+        NSGraphicsContext.currentContext.compositingOperation = NSCompositingOperationClear;
+        [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(mark, -1.25, -1.25)] fill];
+        NSGraphicsContext.currentContext.compositingOperation = NSCompositingOperationSourceOver;
+        [(tone == 1 ? NSColor.systemBlueColor : tone == 2 ? NSColor.systemOrangeColor : NSColor.systemRedColor) setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:mark] fill];
+        // Not by colour alone: dots for work, an exclamation mark for a warning, a cross for something critical.
+        [NSColor.whiteColor set];
+        NSBezierPath *line = [NSBezierPath new];
+        line.lineWidth = 1.3;
+        line.lineCapStyle = NSLineCapStyleRound;
+        double x = NSMidX(mark), y = NSMidY(mark);
+        if (tone == 1) {
+            for (int i = -1; i <= 1; i++) [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x + 2.1 * i - 0.7, y - 0.7, 1.4, 1.4)] fill];
+        } else if (tone == 2) {
+            [line moveToPoint:NSMakePoint(x, y + 2.3)];
+            [line lineToPoint:NSMakePoint(x, y)];
+            [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x - 0.75, y - 2.9, 1.5, 1.5)] fill];
+        } else {
+            [line moveToPoint:NSMakePoint(x - 1.6, y - 1.6)];
+            [line lineToPoint:NSMakePoint(x + 1.6, y + 1.6)];
+            [line moveToPoint:NSMakePoint(x - 1.6, y + 1.6)];
+            [line lineToPoint:NSMakePoint(x + 1.6, y - 1.6)];
+        }
+        [line stroke];
+        return YES;
+    }];
+    image.template = !marked;
+    image.accessibilityDescription = says;
     return image;
 }
 
-static NSMenuItem *choice(NSString *title, NSInteger tag, NSString *key) {
-    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:title action:@selector(pick:) keyEquivalent:key];
+static NSMenuItem *choice(NSString *title, NSInteger tag, NSString *picture) {
+    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:title action:@selector(pick:) keyEquivalent:@""];
+    it.image = [NSImage imageWithSystemSymbolName:picture accessibilityDescription:nil];
     it.target = menu;
     it.tag = tag;
     return it;
@@ -64,7 +98,7 @@ void drobo_menu_show(int32_t tone, const uint8_t *text, uint64_t len) {
         if ([now isEqualToString:menu.shown]) return;
         menu.shown = now;
         NSArray<NSString *> *lines = [all componentsSeparatedByString:@"\n"];
-        menu.item.button.image = symbol(tone, lines[0]);
+        menu.item.button.image = glyph(tone, lines[0]);
         menu.item.button.toolTip = lines[0];
         NSMenu *m = menu.item.menu;
         [m removeAllItems];
@@ -75,10 +109,10 @@ void drobo_menu_show(int32_t tone, const uint8_t *text, uint64_t len) {
             [m addItem:it];
         }
         [m addItem:NSMenuItem.separatorItem];
-        [m addItem:choice(@"Open Drobo Admin…", PickOpen, @"")];
-        [m addItem:choice(@"Check Now", PickCheck, @"")];
+        [m addItem:choice(@"Open Drobo Admin…", PickOpen, @"macwindow")];
+        [m addItem:choice(@"Check Now", PickCheck, @"arrow.clockwise")];
         [m addItem:NSMenuItem.separatorItem];
-        [m addItem:choice(@"Quit Drobo Admin", PickQuit, @"")];
+        [m addItem:choice(@"Quit Drobo Admin", PickQuit, @"power")];
     }
 }
 

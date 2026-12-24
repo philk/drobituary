@@ -1,7 +1,6 @@
 /// Draws the window. Everything here only reads `State`; what a click does is in `app.blood`.
 namespace drobo_admin
 
-const THEME: ui.tokens.Theme = .Dark
 const SIDEBAR: f32 = 190.0
 const CONTENT: f32 = 640.0
 
@@ -15,8 +14,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 ui.kit.divider_v(mut v, "edge", THEME)
                 v.col("content", ui.Box.fill()) { mut v =>
                     let pad = v.style(ui.Style { pad: ui.Insets.all(24.0) })
-                    v.scroll("page", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: pad }) { mut v =>
-                        page(s, mut v)
+                    v.scroll("page", ui.Box { w: .Fill, h: .Fill, style: pad }) { mut v =>
+                        // Each page fades in as it's picked.
+                        let fade = v.style(ui.Style { fade_enter: true })
+                        v.col(s.page.title(), ui.Box { h: .Hug, gap: 16.0, style: fade }) { mut v => page(s, mut v) }
                     }
                     footer(s, mut v)
                 }
@@ -28,22 +29,6 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 // Small pieces
-
-priv fn heading(mut v: ui.View<Msg>, key: str, text: str) {
-    let st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(ui.Theme.dark().text) })
-    v.text(key, text, st)
-}
-
-priv fn note(mut v: ui.View<Msg>, key: str, text: str) {
-    let st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(ui.Theme.dark().muted) })
-    v.text(key, text, st)
-}
-
-priv fn card(mut v: ui.View<Msg>, key: str, title: str, body: |mut ui.View<Msg>| -> ()) {
-    v.col("$key-box", ui.Box { h: .Hug, max_w: CONTENT }) { mut v =>
-        ui.kit.card_titled(mut v, key, title, "", .Default, THEME) { mut v => body(mut v) }
-    }
-}
 
 /// A labelled text field.
 priv fn entry(mut v: ui.View<Msg>, key: str, label: str, value: str, field: Field) {
@@ -67,63 +52,14 @@ priv fn field_style(mut v: ui.View<Msg>, key: str, empty: bool) -> ui.StyleId {
     let t = ui.Theme.dark()
     let id = v.scope_id().child(key)
     v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: id
-        bg: .Some(t.bg), color: .Some(if empty { t.subtle } else { t.text }), border_w: 1.0, border: .Some(t.border)
+        pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, focus_for: id
+        bg: .Some(black(0.32)), color: .Some(if empty { t.subtle } else { t.text }), border_w: 1.0, border: .Some(white(0.05)), hover_border: .Some(white(0.14)), pressed_border: .Some(light_blue())
     })
 }
 
 /// A button that waits its turn while something is going on.
 priv fn action(s: State, mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, move msg: Msg) {
     ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, disabled: s.busy.len() > 0 }, THEME, move msg)
-}
-
-priv fn main_blue() -> ui.Color { ui.Color.srgb(38, 104, 208, 1.0) }
-
-/// A setting that's on or off. The whole row can be clicked.
-priv fn switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, flip: Flip) {
-    let t = ui.Theme.dark()
-    v.stack(key, ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
-        let id = v.scope_id().child("action")
-        let words = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 7.0, right: 60.0, bottom: 7.0 }, bg: .Some(ui.Color.clear()) })
-        v.button_box("action", label, .Fill, .Fill, words, .Toggle(flip))
-        v.describe_switch(on)
-        v.row("picture", ui.Box { h: .Fill, align: .Center }) { mut v =>
-            v.decorative()
-            v.spacer("lead", .Fill, .Fill)
-            let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { main_blue() } else { t.subtle.with_alpha(0.4) }), pad: ui.Insets { left: if on { 20.0 } else { 2.0 }, top: 2.0, right: 2.0, bottom: 2.0 }, focus_for: id })
-            switch_knob(mut v, track)
-        }
-    }
-}
-
-priv fn switch_knob(mut v: ui.View<Msg>, track: ui.StyleId) {
-    v.row("track", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 22.0 }, style: track }) { mut v =>
-        let knob = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)) })
-        v.col("knob", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, style: knob }) { mut _v => }
-    }
-}
-
-/// The button that does what the page is for. The toolkit's own is red, and here red means danger.
-priv fn main_button(mut v: ui.View<Msg>, key: str, label: str, off: bool, move msg: Msg) {
-    let blue = main_blue()
-    let white = ui.Color.srgb(255, 255, 255, 1.0)
-    let font = ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
-    let id = v.scope_id().child(key)
-    let pad = ui.Insets.xy(14.0, 6.0)
-    if off {
-        let _ = move msg
-        let box = v.style(ui.Style { bg: .Some(blue), radius: 6.0, pad, opacity: 0.45 })
-        v.row(key, ui.Box { style: box, w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
-            v.describe(ui.DISABLED, "")
-            v.text("label", label, v.style(ui.Style { font, color: .Some(white) }))
-        }
-        return
-    }
-    let st = v.style(ui.Style {
-        font, bg: .Some(blue), color: .Some(white), radius: 6.0, pad
-        hover_bg: .Some(ui.Color.srgb(58, 124, 228, 1.0)), pressed_bg: .Some(ui.Color.srgb(28, 84, 178, 1.0)), focus_for: id
-    })
-    v.button_box(key, label, .Hug, .Fixed { pt: 32.0 }, st, move msg)
 }
 
 priv fn feedback(tone: drobo.Tone) -> ui.kit.FeedbackTone {
@@ -135,47 +71,54 @@ priv fn feedback(tone: drobo.Tone) -> ui.kit.FeedbackTone {
     }
 }
 
-priv fn badge_tone(tone: drobo.Tone) -> ui.kit.BadgeTone {
-    match tone {
-        .Good => .Ok
-        .Warning => .Warn
-        .Bad => .Danger
-        .Busy => .Link
-        .Quiet => .Neutral
-    }
-}
-
 priv fn notice(s: State, mut v: ui.View<Msg>) {
-    if s.busy.len() > 0 { ui.kit.callout(mut v, "busy", .Info, "", s.busy, THEME) }
+    if s.busy.len() > 0 {
+        v.row("busy", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            ui.kit.spinner(mut v, "spin", 16.0, light_blue())
+            v.label(s.busy)
+        }
+    }
     else if s.notice is .Some(n) { ui.kit.callout(mut v, "notice", feedback(n.tone), "", n.text, THEME) }
 }
 
 // Connecting
 
 priv fn connect_page(s: State, mut v: ui.View<Msg>) {
-    let pad = v.style(ui.Style { pad: ui.Insets { left: 32.0, top: 48.0, right: 32.0, bottom: 32.0 } })
-    v.scroll("connect", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: pad }) { mut v =>
-        heading(mut v, "title", "Drobo Admin")
-        card(mut v, "to", "Connect to your Drobo") { mut v =>
-            entry(mut v, "address", "IP address", s.address, .Address)
-            switch(mut v, "signin", "Sign in as the administrator", s.sign_in_shown, .SignInShown)
-            if s.sign_in_shown {
-                note(mut v, "signin-note", "Only needed if the Drobo refuses to connect or to save changes without it.")
-                entry(mut v, "name", "Administrator name", s.sign_in_name, .SignInName)
-                secret_entry(mut v, "password", "Password", s.sign_in_password, .SignIn)
-            }
-            connect_buttons(s, mut v)
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 32.0, top: 64.0, right: 32.0, bottom: 32.0 } })
+    v.scroll("connect", ui.Box { w: .Fill, h: .Fill, style: pad }) { mut v =>
+        v.row("across", ui.Box { h: .Hug }) { mut v =>
+            v.space()
+            v.col("middle", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 16.0 }) { mut v => connect_cards(s, mut v) }
+            v.space()
         }
-        if s.found.len() > 0 {
-            card(mut v, "found", "Found on your network") { mut v =>
-                for i in 0..s.found.len() {
-                    found_row(s, i, mut v)
-                }
-            }
-        }
-        v.col("notice-box", ui.Box { h: .Hug, max_w: CONTENT }) { mut v => notice(s, mut v) }
     }
     v.key(.Enter, ui.Mods {}, .Connect)
+}
+
+priv fn connect_cards(s: State, mut v: ui.View<Msg>) {
+    v.row("top", ui.Box { h: .Hug, gap: 20.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v =>
+        emblem(mut v, "emblem", s.busy.len() > 0)
+        v.col("words", ui.Box.col(4.0)) { mut v =>
+            v.text("title", "Drobo Admin", v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_BOLD), color: .Some(ui.Theme.dark().text) }))
+            note(mut v, "line", "Looks after your Drobo FS.")
+        }
+    }
+    card(mut v, "to", "network", "Connect to your Drobo") { mut v =>
+        entry(mut v, "address", "IP address", s.address, .Address)
+        switch(mut v, "signin", "Sign in as the administrator", s.sign_in_shown, .SignInShown)
+        if s.sign_in_shown {
+            note(mut v, "signin-note", "Only needed if the Drobo refuses to connect or to save changes without it.")
+            entry(mut v, "name", "Administrator name", s.sign_in_name, .SignInName)
+            secret_entry(mut v, "password", "Password", s.sign_in_password, .SignIn)
+        }
+        connect_buttons(s, mut v)
+    }
+    if s.found.len() > 0 {
+        card(mut v, "found", "dot.radiowaves.left.and.right", "Found on your network") { mut v =>
+            for i in 0..s.found.len() { found_row(s, i, mut v) }
+        }
+    }
+    v.col("notice-box", ui.Box { h: .Hug }) { mut v => notice(s, mut v) }
 }
 
 priv fn connect_buttons(s: State, mut v: ui.View<Msg>) {
@@ -212,26 +155,62 @@ pub fn Page.title(p: Page) -> str {
     }
 }
 
+priv fn Page.icon(p: Page) -> str {
+    match p {
+        .Overview => "gauge.with.dots.needle.33percent"
+        .General => "gearshape.fill"
+        .Network => "network"
+        .Admin => "person.badge.key.fill"
+        .Shares => "folder.fill.badge.person.crop"
+        .Notifications => "bell.fill"
+        .Tools => "wrench.and.screwdriver.fill"
+    }
+}
+
 priv fn sidebar(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
     // The window's own buttons are in the top left corner.
-    let st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets { left: 10.0, top: 40.0, right: 10.0, bottom: 16.0 } })
-    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR }, h: .Fill, gap: 4.0, style: st }) { mut v =>
-        let name_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(10.0, 4.0) })
-        v.text("name", if s.have.status.name.len() > 0 { s.have.status.name } else { "Drobo" }, name_st)
-        for p in PAGES {
-            let here = p == s.page
-            let label = if s.changed(p) { "${p.title()} •" } else { p.title() }
-            let item = v.style(ui.Style {
-                pad: ui.Insets.xy(10.0, 7.0), radius: 6.0
-                bg: .Some(if here { t.border } else { ui.Color.clear() })
-                color: .Some(if here { t.text } else { t.muted })
-            })
-            v.button_box(p.title(), label, .Fill, .Fixed { pt: 32.0 }, item, .Go(p))
-            v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-        }
+    let st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(32, 34, 40, 1.0), to: ui.Color.srgb(21, 22, 25, 1.0), vertical: true })
+        pad: ui.Insets { left: 10.0, top: 42.0, right: 10.0, bottom: 14.0 }
+    })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR }, h: .Fill, gap: 3.0, style: st }) { mut v =>
+        sidebar_name(s, mut v)
+        for p in PAGES { sidebar_item(s, p, mut v) }
         v.space()
         action(s, mut v, "leave", "Disconnect", .Ghost, .Disconnect)
+    }
+}
+
+/// The Drobo's name, with a light that shows how it is on every page.
+priv fn sidebar_name(s: State, mut v: ui.View<Msg>) {
+    let worst = s.have.status.messages()[0]
+    v.row("who", ui.Box { h: .Hug, gap: 2.0, align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 10.0 } }) { mut v =>
+        lamp(mut v, "lamp", 8.0, 8.0, tone_color(worst.tone), true, worst.tone is .Bad || worst.tone is .Busy)
+        let name_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_BOLD), color: .Some(ui.Theme.dark().text) })
+        v.text("name", if s.have.status.name.len() > 0 { s.have.status.name } else { "Drobo" }, name_st)
+    }
+}
+
+priv fn sidebar_item(s: State, p: Page, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let here = p == s.page
+    v.stack(p.title(), ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
+        let id = v.scope_id().child("go")
+        let item = v.style(ui.Style {
+            pad: ui.Insets { left: 36.0, top: 7.0, right: 22.0, bottom: 7.0 }, radius: 8.0, focus_for: id
+            font: ui.Font.sized(13.0, if here { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+            bg: .Some(if here { main_blue().with_alpha(0.55) } else { ui.Color.clear() })
+            hover_bg: .Some(if here { main_blue().with_alpha(0.65) } else { white(0.06) })
+            color: .Some(if here { white(1.0) } else { t.muted }), hover_color: .Some(white(1.0))
+        })
+        v.button_box("go", p.title(), .Fill, .Fill, item, .Go(p))
+        v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if s.changed(p) { "Not saved yet" } else { "" })
+        v.row("over", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.decorative()
+            symbol(mut v, "icon", p.icon(), 13.0, if here { white(1.0) } else { light_blue() })
+            v.space()
+            if s.changed(p) { dot(mut v, "unsaved", if here { white(1.0) } else { light_blue() }) }
+        }
     }
 }
 
@@ -254,9 +233,9 @@ priv fn page(s: State, mut v: ui.View<Msg>) {
 
 /// The bar under a page: what's happening, and Save where there's something to save.
 priv fn footer(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
     let form = !(s.page is .Overview || s.page is .Tools)
-    let st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(24.0, 12.0) })
+    let st = v.style(ui.Style { bg: .Some(ui.Color.srgb(24, 25, 29, 1.0)), pad: ui.Insets.xy(24.0, 12.0) })
+    ui.kit.divider_h(mut v, "footer-edge", THEME)
     v.col("footer", ui.Box { h: .Hug, gap: 10.0, style: st }) { mut v =>
         notice(s, mut v)
         let changed = s.changed(s.page)
@@ -281,51 +260,58 @@ priv fn fact(mut v: ui.View<Msg>, key: str, name: str, value: str) {
     }
 }
 
-priv fn message_row(m: drobo.Message, mut v: ui.View<Msg>) {
-    if m.detail.len() > 0 { ui.kit.callout(mut v, "m", feedback(m.tone), m.title, m.detail, THEME) }
-    else { ui.kit.callout(mut v, "m", feedback(m.tone), "", m.title, THEME) }
-}
-
 priv fn percent(hundredths: u64) -> f32 { hundredths.to_f32() / 10_000.0 }
+
+const FRONT: f32 = 316.0
+const BESIDE: f32 = CONTENT - FRONT - 24.0
 
 priv fn overview_page(s: State, mut v: ui.View<Msg>) {
     let d = s.have.status
-    let messages = d.messages()
-    v.col("messages", ui.Box { h: .Hug, gap: 8.0, max_w: CONTENT }) { mut v =>
-        for i in 0..messages.len() {
-            v.row_ix(i, ui.Box { h: .Hug }) { mut v => message_row(messages[i], mut v) }
-        }
-        if s.have.gaps.len() > 0 { ui.kit.callout(mut v, "gaps", .Warn, "Some settings couldn't be read", std.text.join(s.have.gaps, "\n"), THEME) }
-    }
-    card(mut v, "space", "Space") { mut v =>
-        ui.kit.meter(mut v, "meter", percent(d.fullness()), percent(d.yellow), percent(d.red), CONTENT - 32.0, THEME)
-        v.label("${drobo.size_text(d.used)} used, ${drobo.size_text(d.free)} free of ${drobo.size_text(d.total)}")
-    }
-    card(mut v, "bays", "Drives") { mut v =>
-        for i in 0..d.bays.len() {
-            bay_row(d.bays[i], i, mut v)
+    v.row("top", ui.Box { h: .Hug, gap: 24.0, max_w: CONTENT }) { mut v =>
+        drobo_front(mut v, "front", d, FRONT)
+        v.col("beside", ui.Box { w: .Fixed { pt: BESIDE }, h: .Hug, gap: 22.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let messages = d.messages()
+            for i in 0..messages.len() { message(messages[i], i, mut v) }
+            space(d, mut v)
         }
     }
-    card(mut v, "about", "This Drobo") { mut v =>
+    if s.have.gaps.len() > 0 {
+        v.col("gaps-box", ui.Box { h: .Hug, max_w: CONTENT }) { mut v =>
+            ui.kit.callout(mut v, "gaps", .Warn, "Some settings couldn't be read", std.text.join(s.have.gaps, "\n"), THEME)
+        }
+    }
+    card(mut v, "about", "info.circle.fill", "This Drobo") { mut v =>
         fact(mut v, "serial", "Serial number", d.serial)
         fact(mut v, "firmware", "Firmware", d.firmware)
     }
 }
 
-priv fn bay_row(b: drobo.Bay, i: u64, mut v: ui.View<Msg>) {
-    let state = b.state()
-    v.row_ix(i, ui.Box.row(12.0)) { mut v =>
-        v.text_box("n", "Bay ${b.number}", .Fixed { pt: 50.0 }, .Hug, ui.StyleId.none())
-        v.col("what", ui.Box.col(2.0)) { mut v =>
-            v.label(if b.has_drive() { "${drobo.size_text(b.bytes)} drive" } else { "No drive" })
+/// One thing the Drobo has to say. The first one is the most important, so it's the biggest.
+priv fn message(m: drobo.Message, i: u64, mut v: ui.View<Msg>) {
+    let size: f32 = if i == 0 { 20.0 } else { 14.0 }
+    v.row_ix(i, ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+        symbol(mut v, "icon", tone_symbol(m.tone), size, tone_color(m.tone))
+        v.col("words", ui.Box.col(4.0)) { mut v =>
+            v.text("title", m.title, v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(ui.Theme.dark().text) }))
+            if m.detail.len() > 0 { note(mut v, "detail", m.detail) }
         }
-        ui.kit.badge(mut v, "state", state.title, badge_tone(state.tone), THEME)
+    }
+}
+
+priv fn space(d: drobo.Status, mut v: ui.View<Msg>) {
+    v.col("space", ui.Box.col(8.0)) { mut v =>
+        v.row("sum", ui.Box { h: .Hug, gap: 8.0, align: .Baseline }) { mut v =>
+            v.text("free", drobo.size_text(d.free), v.style(ui.Style { font: ui.Font.sized(30.0, ui.FACE_BOLD), color: .Some(ui.Theme.dark().text) }))
+            v.text("word", "free", v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(ui.Theme.dark().muted) }))
+        }
+        space_bar(mut v, "bar", percent(d.fullness()), percent(d.yellow), percent(d.red), BESIDE)
+        note(mut v, "used", "${drobo.size_text(d.used)} of ${drobo.size_text(d.total)} used (${d.fullness() / 100}%)")
     }
 }
 
 priv fn general_page(s: State, mut v: ui.View<Msg>) {
     if s.have.policy is .Some(_) {
-        card(mut v, "disks", "Drives") { mut v =>
+        card(mut v, "disks", "internaldrive.fill", "Drives") { mut v =>
             switch(mut v, "dual", "Protect against two drive failures", s.policy.dual_redundancy(), .Dual)
             note(mut v, "dual-note", "Uses more space and needs at least 3 drives. Turning this on or off makes the Drobo rearrange all your data, which can take days.")
             ui.kit.divider_h(mut v, "line", THEME)
@@ -334,9 +320,21 @@ priv fn general_page(s: State, mut v: ui.View<Msg>) {
         }
     }
     if s.have.brightness is .Some(_) {
-        card(mut v, "lights", "Lights") { mut v =>
-            note(mut v, "lights-note", "Brightness, from 1 (dimmest) to 10")
+        card(mut v, "lights", "lightbulb.fill", "Lights") { mut v =>
+            brightness_preview(s.brightness, mut v)
             ui.kit.segments(mut v, "brightness", ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"], std.num.max(s.brightness, 1) - 1, 480.0, THEME) { i => Msg.Brightness { step: i + 1 } }
+        }
+    }
+}
+
+/// Lights about as bright as the ones on the Drobo will be.
+priv fn brightness_preview(step: u64, mut v: ui.View<Msg>) {
+    let strength = 0.15 + 0.085 * step.to_f32()
+    v.row("preview", ui.Box { h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { h: .Hug }) { mut v => note(mut v, "about", "Brightness, from 1 (dimmest) to 10") }
+        lamp(mut v, "bay", 6.0, 16.0, tone_color(.Good).with_alpha(strength), true, false)
+        for i in 0..3u64 {
+            v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => lamp(mut v, "lamp", 8.0, 8.0, light_blue().with_alpha(strength), true, false) }
         }
     }
 }
@@ -346,11 +344,11 @@ priv fn network_page(s: State, mut v: ui.View<Msg>) {
     v.col("warn-box", ui.Box { h: .Hug, max_w: CONTENT }) { mut v =>
         ui.kit.callout(mut v, "warn", .Warn, "", "These take effect when the Drobo restarts. A wrong address can make it unreachable from this app.", THEME)
     }
-    card(mut v, "names", "Name") { mut v =>
+    card(mut v, "names", "tag.fill", "Name") { mut v =>
         entry(mut v, "name", "Drobo name", n.name, .NetName)
         entry(mut v, "workgroup", "Windows workgroup", n.workgroup, .Workgroup)
     }
-    card(mut v, "address", "Address") { mut v =>
+    card(mut v, "address", "point.3.connected.trianglepath.dotted", "Address") { mut v =>
         ui.kit.segments(mut v, "how", ["Automatic (DHCP)", "Manual"], if n.manual { 1 } else { 0 }, 300.0, THEME) { i => if (i == 1) != n.manual { Msg.Toggle { flip: .Manual } } else { Msg.Dismiss } }
         if n.manual {
             entry(mut v, "ip", "IP address", n.ip, .Ip)
@@ -361,7 +359,7 @@ priv fn network_page(s: State, mut v: ui.View<Msg>) {
         }
     }
     if n.has_mtu {
-        card(mut v, "frames", "Frame size") { mut v =>
+        card(mut v, "frames", "arrow.left.and.right", "Frame size") { mut v =>
             switch(mut v, "custom", "Use a custom frame size (MTU)", n.custom_mtu, .CustomMtu)
             if n.custom_mtu {
                 entry(mut v, "mtu", "MTU, 1500 to 9000", n.mtu, .Mtu)
@@ -372,12 +370,12 @@ priv fn network_page(s: State, mut v: ui.View<Msg>) {
 }
 
 priv fn admin_page(s: State, mut v: ui.View<Msg>) {
-    card(mut v, "who", "Administrator") { mut v =>
+    card(mut v, "who", "person.badge.key.fill", "Administrator") { mut v =>
         entry(mut v, "name", "Name", s.admin.username, .AdminName)
         secret_entry(mut v, "password", "New password (leave empty to keep the current one)", s.admin_password, .Admin)
         secret_entry(mut v, "again", "New password again", s.admin_again, .AdminAgain)
     }
-    card(mut v, "apps", "DroboApps") { mut v =>
+    card(mut v, "apps", "shippingbox.fill", "DroboApps") { mut v =>
         switch(mut v, "enabled", "Allow DroboApps to run", s.admin.apps, .AppsEnabled)
         note(mut v, "note", "Extra programs that run on the Drobo itself.")
     }
@@ -385,7 +383,7 @@ priv fn admin_page(s: State, mut v: ui.View<Msg>) {
 
 priv fn shares_page(s: State, mut v: ui.View<Msg>) {
     let f = s.shares
-    card(mut v, "list", "Shares") { mut v =>
+    card(mut v, "list", "folder.fill", "Shares") { mut v =>
         for i in 0..f.shares.len() {
             share_row(f.shares[i], i, i == s.share, mut v)
         }
@@ -393,7 +391,7 @@ priv fn shares_page(s: State, mut v: ui.View<Msg>) {
     }
     if s.share < f.shares.len() {
         let it = f.shares[s.share]
-        card(mut v, "share", if it.name.len() > 0 { it.name } else { "New share" }) { mut v =>
+        card(mut v, "share", "slider.horizontal.3", if it.name.len() > 0 { it.name } else { "New share" }) { mut v =>
             entry(mut v, "name", "Name", it.name, .ShareName)
             switch(mut v, "tm", "Use for Time Machine", it.time_machine, .TimeMachine)
             if it.time_machine { entry(mut v, "limit", "Time Machine size limit in GB", it.max_gb, .ShareLimit) }
@@ -407,7 +405,7 @@ priv fn shares_page(s: State, mut v: ui.View<Msg>) {
             note(mut v, "remove-note", "Removing a share erases everything in it when you save.")
         }
     }
-    card(mut v, "users", "Users") { mut v =>
+    card(mut v, "users", "person.2.fill", "Users") { mut v =>
         if f.users.len() == 0 { note(mut v, "none", "No users besides the administrator.") }
         for i in 0..f.users.len() {
             user_row(f.users[i].name, i, mut v)
@@ -448,7 +446,7 @@ priv fn user_row(name: str, i: u64, mut v: ui.View<Msg>) {
 
 priv fn notifications_page(s: State, mut v: ui.View<Msg>) {
     let typed = s.hook_typed.trim()
-    card(mut v, "hook", "Webhook") { mut v =>
+    card(mut v, "hook", "paperplane.fill", "Webhook") { mut v =>
         note(mut v, "about", "Drobo Admin posts a message to this address when something goes wrong with the Drobo, and another when it's over. It has to be running, but its window can be closed.")
         entry(mut v, "url", "Webhook address", s.hook_typed, .Webhook)
         if typed.len() > 0 && drobo.hook_problem(typed) is .None {
@@ -469,24 +467,25 @@ priv fn notifications_page(s: State, mut v: ui.View<Msg>) {
     note(mut v, "once", "If the Linux daemon sends alerts too, use a webhook in only one of the two, or every alert arrives twice.")
 }
 
-priv fn tool(s: State, mut v: ui.View<Msg>, key: str, text: str, label: str, kind: ui.kit.ButtonKind, move msg: Msg) {
+priv fn tool(s: State, mut v: ui.View<Msg>, key: str, icon: str, text: str, label: str, kind: ui.kit.ButtonKind, move msg: Msg) {
     let m = move msg
-    v.row(key, ui.Box.row(16.0)) { mut v =>
+    v.row(key, ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        symbol(mut v, "icon", icon, 16.0, ui.Theme.dark().muted)
         v.col("text", ui.Box { h: .Hug }) { mut v => note(mut v, "about", text) }
         action(s, mut v, "go", label, kind, move m)
     }
 }
 
 priv fn tools_page(s: State, mut v: ui.View<Msg>) {
-    card(mut v, "help", "Everyday") { mut v =>
-        tool(s, mut v, "blink", "Blink the lights, to see which Drobo this is.", "Blink lights", .Secondary, .Do(.Blink))
-        tool(s, mut v, "time", "Set the Drobo's clock and time zone from this Mac.", "Set clock", .Secondary, .Do(.SetTime))
-        tool(s, mut v, "diag", "Save the Drobo's diagnostics file to your Downloads folder. Its contents are encrypted by the Drobo.", "Get diagnostics", .Secondary, .Do(.Diagnostics))
+    card(mut v, "help", "wand.and.stars", "Everyday") { mut v =>
+        tool(s, mut v, "blink", "lightbulb.max", "Blink the lights, to see which Drobo this is.", "Blink lights", .Secondary, .Do(.Blink))
+        tool(s, mut v, "time", "clock", "Set the Drobo's clock and time zone from this Mac.", "Set clock", .Secondary, .Do(.SetTime))
+        tool(s, mut v, "diag", "stethoscope", "Save the Drobo's diagnostics file to your Downloads folder. Its contents are encrypted by the Drobo.", "Get diagnostics", .Secondary, .Do(.Diagnostics))
     }
-    card(mut v, "power", "Power") { mut v =>
-        tool(s, mut v, "standby", "Put the Drobo in standby.", "Standby", .Secondary, .Ask(.Standby))
-        tool(s, mut v, "restart", "Restart the Drobo.", "Restart", .Secondary, .Ask(.Restart))
-        tool(s, mut v, "off", "Shut the Drobo down safely before unplugging it.", "Shut down", .Secondary, .Ask(.ShutDown))
+    card(mut v, "power", "power", "Power") { mut v =>
+        tool(s, mut v, "standby", "moon.zzz", "Put the Drobo in standby.", "Standby", .Secondary, .Ask(.Standby))
+        tool(s, mut v, "restart", "arrow.clockwise", "Restart the Drobo.", "Restart", .Secondary, .Ask(.Restart))
+        tool(s, mut v, "off", "power", "Shut the Drobo down safely before unplugging it.", "Shut down", .Secondary, .Ask(.ShutDown))
     }
     if s.erase_shown { erase_panel(s, mut v) }
     else {

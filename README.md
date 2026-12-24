@@ -29,13 +29,15 @@ If the Drobo refuses changes, disconnect and connect again with "Sign in as the 
 It needs an Apple silicon Mac with macOS 15 or later. Building needs Blood 0.0.21 and Clang. The first time you connect,
 macOS asks whether the app may use the local network. Allow it.
 
-The menu bar icon is a drive. It gets an orange mark for a warning and a red one for something critical, and its
-menu says what's wrong. Closing the window leaves the app in the menu bar; Quit is in its menu. To start it when you
+The menu bar icon is a little Drobo. It gets an orange mark for a warning, a red one for something critical and a blue
+one while the Drobo is working on its drives. It's faint when there's no news from the Drobo. Its menu says what's wrong. Closing the window leaves the app in the menu bar; Quit is in its menu. To start it when you
 log in, move it to Applications and add it in System Settings > General > Login Items.
+
+The app's icon is drawn by `mac/icon/icon.swift`. After changing it, run `mac/icon/make-icon.sh`.
 
 | Page | |
 |---|---|
-| Status | health, space, the five bays, serial number, firmware |
+| Status | health, space, serial number, firmware, and the front of the Drobo with its lights as they are now |
 | General | protection against one or two drive failures, drive sleep, light brightness |
 | Network | name, workgroup, automatic or manual address, DNS, frame size |
 | Administrator | name, password, DroboApps on or off |

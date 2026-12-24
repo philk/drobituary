@@ -1,0 +1,263 @@
+/// The parts the pages are made of: colours, cards, switches, lights and the picture of the Drobo.
+namespace drobo_admin
+
+const THEME: ui.tokens.Theme = .Dark
+
+priv fn white(alpha: f32) -> ui.Color { ui.Color.srgb(255, 255, 255, alpha) }
+priv fn black(alpha: f32) -> ui.Color { ui.Color.srgb(0, 0, 0, alpha) }
+
+/// The blue of the Drobo's capacity lights. The toolkit's own accent is red, and here red means danger.
+priv fn main_blue() -> ui.Color { ui.Color.srgb(38, 104, 208, 1.0) }
+priv fn light_blue() -> ui.Color { ui.Color.srgb(74, 158, 255, 1.0) }
+
+fn tone_color(tone: drobo.Tone) -> ui.Color {
+    match tone {
+        .Good => ui.Color.srgb(62, 214, 104, 1.0)
+        .Warning => ui.Color.srgb(255, 184, 46, 1.0)
+        .Bad => ui.Color.srgb(255, 82, 72, 1.0)
+        .Busy => light_blue()
+        .Quiet => ui.Theme.dark().subtle
+    }
+}
+
+priv fn tone_symbol(tone: drobo.Tone) -> str {
+    match tone {
+        .Good => "checkmark.circle.fill"
+        .Warning => "exclamationmark.triangle.fill"
+        .Bad => "xmark.octagon.fill"
+        .Busy => "arrow.triangle.2.circlepath"
+        .Quiet => "circle.dashed"
+    }
+}
+
+/// A picture that only repeats what the text beside it says.
+priv fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, color: ui.Color) {
+    v.system_symbol(key, name, size + 6.0, size, ui.FACE_MEDIUM, .Color { color })
+    v.decorative()
+}
+
+priv fn dot(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    v.col(key, ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { corners: .Capsule, bg: .Some(color) }) }) { mut _v => }
+}
+
+priv fn heading(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_BOLD), color: .Some(ui.Theme.dark().text) })
+    v.text(key, text, st)
+}
+
+priv fn note(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(ui.Theme.dark().muted) })
+    v.text(key, text, st)
+}
+
+priv fn card_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(33, 34, 39, 1.0), to: ui.Color.srgb(25, 26, 30, 1.0), vertical: true })
+        border_w: 1.0, border: .Some(white(0.03)), radius: 12.0, pad: ui.Insets.all(18.0)
+        shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.22
+    })
+}
+
+priv fn card(mut v: ui.View<Msg>, key: str, icon: str, title: str, body: |mut ui.View<Msg>| -> ()) {
+    let st = card_style(mut v)
+    v.col(key, ui.Box { h: .Hug, gap: 12.0, max_w: CONTENT, style: st }) { mut v =>
+        v.row("head", ui.Box { h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            symbol(mut v, "icon", icon, 14.0, light_blue())
+            v.text("title", title, v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(ui.Theme.dark().text) }))
+        }
+        body(mut v)
+    }
+}
+
+/// A setting that's on or off. The whole row can be clicked.
+priv fn switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, flip: Flip) {
+    let t = ui.Theme.dark()
+    v.stack(key, ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
+        let id = v.scope_id().child("action")
+        let words = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 7.0, right: 60.0, bottom: 7.0 }, bg: .Some(ui.Color.clear()) })
+        v.button_box("action", label, .Fill, .Fill, words, .Toggle(flip))
+        v.describe_switch(on)
+        v.row("picture", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.spacer("lead", .Fill, .Fill)
+            let way = v.spring("way", if on { 1.0 } else { 0.0 }, ui.motion.SETTLE)
+            let track = v.style(ui.Style { corners: .Capsule, bg: .Some(between(t.subtle.with_alpha(0.4), main_blue(), way)), pad: ui.Insets { left: 2.0 + 18.0 * way, top: 2.0, right: 2.0, bottom: 2.0 }, focus_for: id })
+            switch_knob(mut v, track)
+        }
+    }
+}
+
+priv fn switch_knob(mut v: ui.View<Msg>, track: ui.StyleId) {
+    v.row("track", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 22.0 }, style: track }) { mut v =>
+        let knob = v.style(ui.Style { corners: .Capsule, bg: .Some(white(1.0)), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.3 })
+        v.col("knob", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, style: knob }) { mut _v => }
+    }
+}
+
+priv fn between(a: ui.Color, b: ui.Color, way: f32) -> ui.Color {
+    let w = ui.clamp01(way)
+    ui.Color { r: a.r + (b.r - a.r) * w, g: a.g + (b.g - a.g) * w, b: a.b + (b.b - a.b) * w, a: a.a + (b.a - a.a) * w }
+}
+
+/// The button that does what the page is for.
+priv fn main_button(mut v: ui.View<Msg>, key: str, label: str, off: bool, move msg: Msg) {
+    let font = ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+    let pad = ui.Insets.xy(16.0, 6.0)
+    if off {
+        let _ = move msg
+        let box = v.style(ui.Style { bg: .Some(main_blue()), radius: 8.0, pad, opacity: 0.4 })
+        v.row(key, ui.Box { style: box, w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            v.text("label", label, v.style(ui.Style { font, color: .Some(white(1.0)) }))
+        }
+        return
+    }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font, bg: .Some(main_blue()), color: .Some(white(1.0)), radius: 8.0, pad
+        hover_bg: .Some(ui.Color.srgb(58, 124, 228, 1.0)), pressed_bg: .Some(ui.Color.srgb(28, 84, 178, 1.0)), focus_for: id
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 32.0 }, st, move msg)
+}
+
+/// How full the Drobo is, with marks where it starts to warn.
+priv fn space_bar(mut v: ui.View<Msg>, key: str, full: f32, yellow: f32, red: f32, width: f32) {
+    let now = v.spring("full", ui.clamp01(full), ui.motion.GLIDE)
+    let (from, to) = if full >= red { (ui.Color.srgb(214, 48, 44, 1.0), tone_color(.Bad)) }
+        else if full >= yellow { (ui.Color.srgb(226, 140, 20, 1.0), tone_color(.Warning)) }
+        else { (main_blue(), light_blue()) }
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 12.0 } }) { mut v =>
+        v.decorative()
+        let track = v.style(ui.Style { corners: .Capsule, bg: .Some(black(0.45)), border_w: 1.0, border: .Some(white(0.06)), clip_children: true })
+        v.row("track", ui.Box { w: .Fill, h: .Fill, style: track }) { mut v =>
+            let fill = v.style(ui.Style { corners: .Capsule, gradient: .Some(ui.Gradient { from, to }), opacity: if full > 0.0 { 1.0 } else { 0.0 } })
+            v.col("fill", ui.Box { w: .Fixed { pt: std.num.max(width * now, 12.0) }, h: .Fill, style: fill }) { mut _v => }
+        }
+        mark(mut v, "yellow", yellow, width)
+        mark(mut v, "red", red, width)
+    }
+}
+
+priv fn mark(mut v: ui.View<Msg>, key: str, at: f32, width: f32) {
+    if at <= 0.0 || at >= 1.0 { return }
+    v.row(key, ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: width * at, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("line", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(white(0.4)) }) }) { mut _v => }
+    }
+}
+
+// The Drobo
+
+/// How a light on the Drobo behaves.
+@derive(Copy, Eq, Show)
+pub enum Lamp { Off, Steady { tone: drobo.Tone }, Blinking { tone: drobo.Tone } }
+
+/// The light beside a bay. The real one blinks where this one does.
+pub fn bay_lamp(b: drobo.Bay) -> Lamp {
+    match b.state().tone {
+        .Quiet => .Off
+        .Busy => .Blinking(.Warning)
+        .Bad => .Blinking(.Bad)
+        other => .Steady(other)
+    }
+}
+
+/// How many of the ten blue lights are on: one for each tenth that's in use.
+pub fn space_lamps(s: drobo.Status) -> u64 {
+    if s.used == 0 || s.total == 0 { return 0 }
+    std.num.clamp(s.fullness() / 1000, 1, 10)
+}
+
+/// A light and its glow. It's drawn with strokes, because those can blink without drawing the window again.
+priv fn lamp(mut v: ui.View<Msg>, key: str, w: f32, h: f32, color: ui.Color, lit: bool, blinking: bool) {
+    let room: f32 = 6.0
+    v.canvas(key, ui.Size { w: w + room * 2.0, h: h + room * 2.0 }) { mut c, _t =>
+        let x = room + w * 0.5
+        let a = ui.canvas.Pt.new(x, room + w * 0.5)
+        let b = ui.canvas.Pt.new(x, room + std.num.max(h - w * 0.5, w * 0.5 + 0.01))
+        let drift: ui.canvas.Drift = if blinking { .Breathe { period_ns: 1_400_000_000, low: 0.12 } } else { .Still }
+        if lit {
+            for i in 0..6u64 {
+                c.line(a, b, ui.canvas.StrokeStyle { width: w + 1.9 * (i + 1).to_f32(), ink: color.with_alpha(0.012 * (7 - i).to_f32() * color.a), caps: ui.CAP_ROUND, drift })
+            }
+            c.line(a, b, ui.canvas.StrokeStyle { width: w, ink: color, caps: ui.CAP_ROUND, drift })
+        } else {
+            c.line(a, b, ui.canvas.StrokeStyle { width: w, ink: black(0.7), caps: ui.CAP_ROUND })
+        }
+    }
+    v.decorative()
+}
+
+/// The front of the Drobo, with its lights as they are right now.
+priv fn drobo_front(mut v: ui.View<Msg>, key: str, s: drobo.Status, width: f32) {
+    let body = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(62, 65, 74, 1.0), to: ui.Color.srgb(20, 21, 25, 1.0), vertical: true })
+        border_w: 1.0, border: .Some(white(0.10)), radius: 18.0, pad: ui.Insets { left: 14.0, top: 16.0, right: 14.0, bottom: 10.0 }
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.4
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 6.0, style: body }) { mut v =>
+        for i in 0..s.bays.len() { bay(mut v, s.bays[i], i) }
+        capacity_lamps(mut v, space_lamps(s))
+    }
+}
+
+priv fn bay(mut v: ui.View<Msg>, b: drobo.Bay, i: u64) {
+    let t = ui.Theme.dark()
+    let state = b.state()
+    let slot = v.style(ui.Style {
+        gradient: .Some(if b.has_drive() { ui.Gradient { from: ui.Color.srgb(15, 16, 19, 1.0), to: ui.Color.srgb(30, 32, 37, 1.0), vertical: true } } else { ui.Gradient { from: ui.Color.srgb(6, 6, 8, 1.0), to: ui.Color.srgb(14, 15, 17, 1.0), vertical: true } })
+        border_w: 1.0, border: .Some(white(0.03)), radius: 6.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 4.0, bottom: 0.0 }
+    })
+    let how = bay_lamp(b)
+    let tone = match how {
+        .Steady(x) | .Blinking(x) => x
+        .Off => drobo.Tone.Quiet
+    }
+    v.row_ix(i, ui.Box { h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, style: slot }) { mut v =>
+        v.text_box("n", "${b.number}", .Fixed { pt: 10.0 }, .Hug, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), color: .Some(t.subtle) }))
+        if b.has_drive() { v.text_box("size", drobo.size_text(b.bytes), .Fixed { pt: 54.0 }, .Hug, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })) }
+        let words = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(if tone is .Good || tone is .Quiet { t.muted } else { tone_color(tone) }) })
+        v.text_box("state", state.title, .Fill, .Hug, words)
+        lamp(mut v, "lamp", 6.0, 16.0, tone_color(tone), !(how is .Off), how is .Blinking(_))
+    }
+}
+
+priv fn capacity_lamps(mut v: ui.View<Msg>, lit: u64) {
+    v.row("space", ui.Box { h: .Hug, justify: .SpaceBetween, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.decorative()
+        for i in 0..10u64 {
+            v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => lamp(mut v, "lamp", 8.0, 8.0, light_blue(), i < lit, false) }
+        }
+    }
+}
+
+/// The app's icon, drawn small. Its blue lights run while something is going on.
+priv fn emblem(mut v: ui.View<Msg>, key: str, busy: bool) {
+    let body = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(74, 78, 89, 1.0), to: ui.Color.srgb(18, 19, 23, 1.0), vertical: true })
+        border_w: 1.0, border: .Some(white(0.22)), radius: 21.0
+        shadow_blur: 22.0, shadow_dy: 7.0, shadow_alpha: 0.45
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: 92.0 }, h: .Fixed { pt: 92.0 }, style: body }) { mut v =>
+        v.decorative()
+        v.canvas("lights", ui.Size { w: 92.0, h: 92.0 }) { mut c, _t =>
+            for i in 0..5u64 {
+                let y = 17.0 + 11.4 * i.to_f32()
+                let bay = ui.canvas.StrokeStyle { width: 8.4, ink: ui.Color.srgb(10, 11, 13, 1.0), caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(14.5, y), ui.canvas.Pt.new(77.5, y), bay)
+                let green = tone_color(.Good)
+                let (a, b) = (ui.canvas.Pt.new(75.0, y - 1.6), ui.canvas.Pt.new(75.0, y + 1.6))
+                c.line(a, b, ui.canvas.StrokeStyle { width: 6.5, ink: green.with_alpha(0.22), caps: ui.CAP_ROUND })
+                c.line(a, b, ui.canvas.StrokeStyle { width: 2.8, ink: green, caps: ui.CAP_ROUND })
+            }
+            for i in 0..10u64 {
+                let x = 15.5 + 6.78 * i.to_f32()
+                let (a, b) = (ui.canvas.Pt.new(x, 77.0), ui.canvas.Pt.new(x + 0.01, 77.0))
+                let on = busy || i < 6
+                // A different pace for each light, like a drive being read.
+                let drift: ui.canvas.Drift = if busy { .Breathe { period_ns: 700_000_000 + 90_000_000 * ((i * 7) % 10), low: 0.1 } } else { .Still }
+                if on { c.line(a, b, ui.canvas.StrokeStyle { width: 6.5, ink: light_blue().with_alpha(0.25), caps: ui.CAP_ROUND, drift }) }
+                c.line(a, b, ui.canvas.StrokeStyle { width: 3.6, ink: if on { light_blue() } else { black(0.8) }, caps: ui.CAP_ROUND, drift })
+            }
+        }
+    }
+}

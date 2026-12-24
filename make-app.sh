@@ -5,7 +5,8 @@ cd "${0:A:h}"
 command -v blood >/dev/null || PATH="$HOME/.blood/bin:$PATH"
 blood build drobo_admin.main -o drobo_admin
 app="Drobo Admin.app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp mac/icon/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 mv drobo_admin "$app/Contents/MacOS/drobo_admin"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -15,8 +16,9 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 	<key>CFBundleName</key><string>Drobo Admin</string>
 	<key>CFBundleIdentifier</key><string>local.drobo-admin</string>
 	<key>CFBundleExecutable</key><string>drobo_admin</string>
+	<key>CFBundleIconFile</key><string>AppIcon</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.2.0</string>
+	<key>CFBundleShortVersionString</key><string>0.3.0</string>
 	<key>CFBundleVersion</key><string>1</string>
 	<key>LSMinimumSystemVersion</key><string>15.0</string>
 	<key>NSHighResolutionCapable</key><true/>

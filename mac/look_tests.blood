@@ -1,0 +1,22 @@
+/// The drawn Drobo's lights do what the real ones do.
+namespace drobo_admin
+
+test "a bay's light says what the bay needs" {
+    let lamp_for: Vec<(u64, str)> = [(3, "Steady Tone.Good"), (4, "Blinking Tone.Warning"), (2, "Steady Tone.Warning"), (1, "Blinking Tone.Bad"), (0x86, "Blinking Tone.Bad"), (0x81, "Blinking Tone.Bad"), (0x80, "Off")]
+    for (code, want) in lamp_for {
+        let got = match bay_lamp(drobo.Bay { number: 1, code, bytes: 1 }) {
+            .Off => "Off"
+            .Steady(t) => "Steady $t"
+            .Blinking(t) => "Blinking $t"
+        }
+        assert got == want
+    }
+}
+
+test "each blue light is a tenth of the space" {
+    let cases: Vec<(u64, u64)> = [(0, 0), (1, 1), (99, 1), (100, 1), (579, 5), (999, 9), (1000, 10)]
+    for (used, want) in cases {
+        assert space_lamps(drobo.Status { total: 1000 * drobo.GB, used: used * drobo.GB }) == want
+    }
+    assert space_lamps(drobo.Status {}) == 0
+}
