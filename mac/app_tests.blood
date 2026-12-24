@@ -1,0 +1,185 @@
+/// The window, driven by clicks and typing but without a network.
+namespace drobo_admin
+
+/// The state right after connecting to a practice Drobo.
+priv fn online() -> State fails { drobo.BadXml } {
+    let p = drobo.Practice.new()
+    let s = State {}
+    let status = drobo.Status.parse(std.bytes.of_str(p.status_xml()))?
+    let jobs = std.sync.Channel.new<drobo.Job>(0)
+    s.shown = true
+    tell(mut s, .Connected(drobo.Settings {
+        status
+        network: .Some(p.network.clone()), admin: .Some(p.admin.clone()), apps: .Some(p.apps.clone())
+        shares: .Some(p.shares.clone())
+        policy: .Some(p.policy), brightness: .Some(p.brightness)
+    }), jobs)
+    std.sync.Channel.release(move jobs)
+    s
+}
+
+/// `hear`, without a monitor to give orders to.
+priv fn tell(mut s: State, move n: drobo.News, jobs: std.sync.Channel<drobo.Job>) {
+    let orders = std.sync.Channel.new<drobo.Order>(0)
+    hear(mut s, move n, jobs, orders)
+    std.sync.Channel.release(move orders)
+}
+
+/// Feeds the messages to the window's logic and returns the kinds of jobs that come out.
+priv fn after(mut s: State, move msgs: Vec<Msg>) -> Vec<str> {
+    let jobs = std.sync.Channel.new<drobo.Job>(0)
+    let orders = std.sync.Channel.new<drobo.Order>(0)
+    for m in move msgs { update(mut s, move m, jobs, orders) }
+    jobs.close()
+    let out: Vec<str> = []
+    while jobs.try_recv().ok() is .Some(j) { out.push(kind(j)) }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move orders)
+    out
+}
+
+priv fn kind(j: drobo.Job) -> str {
+    match j {
+        .Find => "find"
+        .Connect { address, .. } => "connect ${address.ip.text()}"
+        .Disconnect => "disconnect"
+        .Refresh => "refresh"
+        .Reload => "reload"
+        .SaveNetwork { .. } => "save network"
+        .SaveAdmin { .. } => "save admin"
+        .SaveShares { .. } => "save shares"
+        .SaveDisks { .. } => "save disks"
+        .SaveBrightness(step) => "save brightness $step"
+        .Run(command) => "run ${command.byte()}"
+        .SetTime => "set time"
+        .Diagnostics { .. } => "diagnostics"
+        _ => "something else"
+    }
+}
+
+test "only local addresses are connected to" {
+    for (text, want) in [("192.168.1.40", "connect 192.168.1.40"), (" 10.0.0.9 ", "connect 10.0.0.9"), ("8.8.8.8", ""), ("172.32.0.1", ""), ("drobo", ""), ("", "")] {
+        let s = State { address: text.clone() }
+        let jobs = after(mut s, [Msg.Connect])
+        assert std.text.join(jobs, ",") == want
+        assert s.notice.is_some() == (want == "")
+    }
+}
+
+test "nothing is saved without a change, and only one job runs at a time" {
+    let s = online()?
+    for p in PAGES { assert !s.changed(p) }
+    s.page = .Admin
+    assert after(mut s, [Msg.Save]).len() == 0
+    assert after(mut s, [Msg.Toggle { flip: .AppsEnabled }, Msg.Save, Msg.Save, Msg.Do { job: .Blink }]) == ["save admin"]
+}
+
+test "changes that are hard to take back ask first" {
+    let s = online()?
+    s.page = .Network
+    assert after(mut s, [Msg.Type { field: .NetName, text: "Attic" }, Msg.Save]).len() == 0
+    assert s.question is .Some(.SaveNetwork)
+    assert after(mut s, [Msg.No]).len() == 0 && s.question is .None
+    assert after(mut s, [Msg.Save, Msg.Yes]) == ["save network"]
+    let t = online()?
+    t.page = .General
+    assert after(mut t, [Msg.Toggle { flip: .Dual }, Msg.Save]).len() == 0 && t.question is .Some(.SaveDisks)
+    assert after(mut t, [Msg.Yes]) == ["save disks"]
+}
+
+test "removing a share needs the word typed" {
+    let s = online()?
+    s.page = .Shares
+    assert after(mut s, [Msg.PickShare { at: 1 }, Msg.RemoveShare, Msg.Save, Msg.Yes]).len() == 0
+    assert s.question is .Some(.SaveShares(doomed)) && doomed == ["Photos"]
+    assert after(mut s, [Msg.Type { field: .ConfirmWord, text: "eras" }, Msg.Yes]).len() == 0
+    assert after(mut s, [Msg.Type { field: .ConfirmWord, text: "erase" }, Msg.Yes]) == ["save shares"]
+}
+
+test "disk settings and lights are saved one after the other" {
+    let s = online()?
+    s.page = .General
+    assert after(mut s, [Msg.Toggle { flip: .SpinDown }, Msg.Brightness { step: 2 }, Msg.Save]) == ["save disks"]
+    let now = drobo.Settings { policy: .Some(s.policy), ..online()?.have.clone() }
+    let jobs = std.sync.Channel.new<drobo.Job>(0)
+    tell(mut s, .Loaded(now.clone()), jobs)
+    tell(mut s, .Done("Saved."), jobs)
+    assert s.busy.len() > 0 && s.brightness == 2
+    assert jobs.try_recv().ok() is .Some(.SaveBrightness(2))
+    now.brightness = .Some(drobo.brightness_value(2))
+    tell(mut s, .Loaded(move now), jobs)
+    tell(mut s, .Done("Saved."), jobs)
+    std.sync.Channel.release(move jobs)
+    assert s.busy.len() == 0 && !s.changed(.General) && s.brightness == 2
+}
+
+test "reading the settings again keeps changes that aren't saved" {
+    let s = online()?
+    s.network.name = "Mine"
+    let now = online()?.have.clone()
+    now.admin = .None
+    let jobs = std.sync.Channel.new<drobo.Job>(0)
+    tell(mut s, .Loaded(move now), jobs)
+    std.sync.Channel.release(move jobs)
+    assert s.network.name == "Mine" && s.changed(.Network)
+    assert !s.readable(.Admin)
+}
+
+test "users" {
+    let s = online()?
+    s.page = .Shares
+    let n = s.shares.users.len()
+    let _ = after(mut s, [Msg.EditUser { at: .None }, Msg.KeepUser])
+    assert s.user is .Some(d) && d.problem.len() > 0
+    let _ = after(mut s, [Msg.Type { field: .UserName, text: "lee" }, Msg.Hide { field: .User, change: ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "longenough" } }, Msg.KeepUser])
+    assert s.user is .None && s.shares.users.len() == n + 1 && s.shares.users[n].password == "longenough"
+    let _ = after(mut s, [Msg.RemoveUser { at: n }])
+    assert !s.changed(.Shares)
+}
+
+test "every page draws, and passwords never reach the window" {
+    let s = online()?
+    s.admin_password.edit(ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "hunter22" })
+    for p in PAGES {
+        s.page = p
+        let w = ui.Scene.open<Msg>(1024, 900.0, 2400.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let shown = std.text.from_utf8_slice(w.slab.v.decl.bytes.items.view_of()) catch { _ => "" }
+        assert shown.contains(p.title()) && !shown.contains("hunter22")
+    }
+}
+
+test "opening the window connects, and closing it lets go unless something isn't saved" {
+    let s = State { address: "192.168.1.40" }
+    assert after(mut s, [Msg.Shown]) == ["connect 192.168.1.40"]
+    let t = online()?
+    assert after(mut t, [Msg.Hidden]) == ["disconnect"]
+    let u = online()?
+    u.network.name = "Mine"
+    assert after(mut u, [Msg.Hidden]).len() == 0 && !u.shown
+}
+
+test "the webhook is used once it's saved, and a bad one isn't" {
+    let s = online()?
+    s.page = .Notifications
+    let _ = after(mut s, [Msg.Type { field: .Webhook, text: "example.com" }, Msg.Save])
+    assert s.hook == "" && s.problem(.Notifications) is .Some(_)
+    let _ = after(mut s, [Msg.Type { field: .Webhook, text: " https://example.com/x " }, Msg.Save])
+    assert s.hook == "https://example.com/x" && !s.changed(.Notifications)
+    let _ = after(mut s, [Msg.Do { job: .TestHook }])
+    assert s.busy.len() > 0
+    notice_sight(mut s, .Tested { why: "Nobody there." })
+    assert s.busy == "" && s.notice is .Some(n) && n.tone is .Bad
+}
+
+test "the menu says how the Drobo is" {
+    let w = drobo.Watch.new()
+    assert menu_lines(w, "") == ["No Drobo yet"] && menu_lines(w, "10.0.0.9") == ["Looking for the Drobo…"]
+    let p = drobo.Practice.new()
+    let _ = w.see(.Ok(drobo.Status.parse(std.bytes.of_str(p.status_xml()))?))
+    assert menu_lines(w, "x") == ["Drobo-FS: Healthy", "3.12 TB of 5.42 TB used (57%)"]
+    p.code = 0x8010
+    let _ = w.see(.Ok(drobo.Status.parse(std.bytes.of_str(p.status_xml()))?))
+    assert menu_lines(w, "x")[0] == "Drobo-FS: A drive has failed" && tone_number(w.tone()) == 3
+}

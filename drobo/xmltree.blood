@@ -1,0 +1,140 @@
+/// A small editable XML tree. The Drobo's settings are read, changed in place and written back whole,
+/// so elements this app doesn't know about survive the round trip.
+namespace drobo
+
+/// The device sent XML that can't be read. `why` is for the person using the app.
+@derive(Eq)
+pub struct BadXml { pub why: str }
+
+pub struct Node {
+    pub name: str
+    /// The start tag's attributes exactly as they were written, with a leading space.
+    pub attrs: str = ""
+    pub text: str = ""
+    pub kids: Vec<Node> = []
+}
+
+const MAX_XML_DEPTH: u64 = 32
+
+/// Parses `src` into a nameless node whose children are the top-level elements. Bytes from the first
+/// NUL on are ignored, because the Drobo ends its documents with one.
+pub fn Node.parse(src: [u8]) -> Node fails { BadXml } {
+    let end: u64 = 0
+    while end < src.len() && src[end] != 0 { end += 1 }
+    let s = xml.Scanner.new()
+    s.push(src[0..end])
+    s.finish()
+    let open: Vec<Node> = [Node { name: "" }]
+    loop {
+        let step = s.next() catch { _ => fail BadXml { why: "The Drobo sent settings that aren't valid XML." } }
+        match step {
+            .Token { token } => {
+                let buf = s.buffer()
+                let top = open.len() - 1
+                if token.kind is .StartTag {
+                    if open.len() > MAX_XML_DEPTH { fail BadXml { why: "The Drobo sent XML that is nested too deeply." } }
+                    open.push(new_element(token, buf))
+                } else if token.kind is .EmptyTag {
+                    open[top].kids.push(new_element(token, buf))
+                } else if token.kind is .EndTag {
+                    let name = lossy(token.qualified(buf))
+                    if top == 0 || open[top].name != name { fail BadXml { why: "The Drobo sent XML whose tags don't match." } }
+                    let done = open.pop() ?? Node { name: "" }
+                    if done.kids.len() > 0 { done.text = "" }
+                    open[top - 1].kids.push(move done)
+                } else if token.kind is .Text {
+                    open[top].text.push(xml.decode(token.content(buf)))
+                } else if token.kind is .Cdata {
+                    open[top].text.push(lossy(token.content(buf)))
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    if open.len() != 1 { fail BadXml { why: "The Drobo sent XML that stops part-way." } }
+    open.pop() ?? Node { name: "" }
+}
+
+priv fn new_element(token: xml.Token, buf: [u8]) -> Node {
+    let attrs = ""
+    let list = token.attrs(buf)
+    while list.next(buf) is .Some(a) {
+        attrs.push(" ${lossy(a.qualified(buf))}=\"")
+        let value = std.bytes.Bytes.new()
+        xml.escape_attr(mut value, a.value(buf))
+        attrs.push(lossy(value.view_of()))
+        attrs.push("\"")
+    }
+    Node { name: lossy(token.qualified(buf)), attrs }
+}
+
+/// Text from bytes, or nothing if they aren't UTF-8.
+pub fn lossy(bytes: [u8]) -> str { std.text.from_utf8_slice(bytes) ?? "" }
+
+/// A new element holding only text.
+pub fn Node.leaf(name: str, text: str) -> Node { Node { name: name.clone(), text: text.clone() } }
+
+/// Where the child called `name` is.
+pub fn Node.index(n: Node, name: str) -> Option<u64> {
+    for i in 0..n.kids.len() {
+        if n.kids[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Node.has(n: Node, name: str) -> bool { n.index(name) is .Some(_) }
+
+/// The text of the child called `name`, or "" if there is none.
+pub fn Node.value(n: Node, name: str) -> str {
+    if n.index(name) is .Some(i) { n.kids[i].text.trim().clone() } else { "" }
+}
+
+/// A child's text as a number, or 0.
+pub fn Node.number(n: Node, name: str) -> u64 { std.num.parse_u64(n.value(name)) ?? 0 }
+
+/// A child's text as a yes or no. The Drobo writes 1 and 0.
+pub fn Node.flag(n: Node, name: str) -> bool {
+    let v = n.value(name)
+    v == "1" || v == "true" || v == "True"
+}
+
+/// Replaces the text of the child called `name`, adding the child if it isn't there.
+pub fn Node.set(mut n: Node, name: str, text: str) {
+    let i = n.at(name)
+    n.kids[i].text = text.clone()
+}
+
+pub fn Node.set_flag(mut n: Node, name: str, on: bool) { n.set(name, if on { "1" } else { "0" }) }
+
+/// The place of the child called `name`, which is added if it isn't there.
+pub fn Node.at(mut n: Node, name: str) -> u64 {
+    if n.index(name) is .Some(i) { return i }
+    n.kids.push(Node { name: name.clone() })
+    n.kids.len() - 1
+}
+
+/// Removes every child called `name`.
+pub fn Node.remove(mut n: Node, name: str) { n.kids.retain({ k => k.name != name }) }
+
+/// A copy of the first element called `name` anywhere below `n`, nearest the top first.
+pub fn Node.deep(n: Node, name: str) -> Option<Node> {
+    if n.index(name) is .Some(i) { return .Some(n.kids[i].clone()) }
+    for k in n.kids {
+        let found = k.deep(name)
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+pub fn Node.render(n: Node) -> str {
+    let out = std.bytes.Bytes.new()
+    render_into(n, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn render_into(n: Node, mut out: std.bytes.Bytes) {
+    if n.name.len() > 0 { out.push_str("<${n.name}${n.attrs}>") }
+    if n.kids.len() == 0 { xml.escape_text(mut out, n.text) }
+    for k in n.kids { render_into(k, mut out) }
+    if n.name.len() > 0 { out.push_str("</${n.name}>") }
+}

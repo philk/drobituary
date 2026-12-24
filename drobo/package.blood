@@ -1,0 +1,6 @@
+/// Talks to a Drobo FS: status, settings, monitoring and alerts. No window and no server.
+Package {
+    name: "drobo"
+    version: "0.2.0"
+    deps: [Dep { name: "xml", source: .Blood }]
+}

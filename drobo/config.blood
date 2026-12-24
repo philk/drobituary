@@ -1,0 +1,497 @@
+/// The Drobo's settings as forms. Each form is read from a section of XML, checked, and written back into
+/// a copy of that same XML.
+namespace drobo
+
+@derive(Copy, Eq, Show)
+pub enum Section { Network, Admin, Apps, Shares }
+
+pub fn Section.tag(s: Section) -> str {
+    match s {
+        .Network => "DRINasNetworkConfig"
+        .Admin => "DRINasAdminConfig"
+        .Apps => "DRINasDroboAppsConfig"
+        .Shares => "DRIShareConfig"
+    }
+}
+
+pub fn Section.read_command(s: Section) -> Command {
+    match s {
+        .Network => .GetNetwork
+        .Admin => .GetAdmin
+        .Apps => .GetApps
+        .Shares => .GetShares
+    }
+}
+
+/// The section from a reply, wherever it is in the document.
+pub fn Section.parse(s: Section, reply: [u8]) -> Node fails { BadXml } {
+    let doc = Node.parse(reply)?
+    let .Some(n) = doc.deep(s.tag()) else { fail BadXml { why: "The Drobo didn't send the settings that were asked for." } }
+    n
+}
+
+pub fn config_document(sections: [Node]) -> str {
+    let root = Node { name: "DRINASConfig" }
+    for s in sections { root.kids.push(s.clone()) }
+    root.render()
+}
+
+/// Writes a new password the way Drobo Dashboard does. The Drobo decodes it with its own serial.
+priv fn set_password(mut n: Node, password: str, serial: str) {
+    n.set("Password", conceal(password, settings_key(serial)))
+    n.set_flag("EncryptedPassword", true)
+    n.set_flag("ValidPassword", true)
+}
+
+// Network
+
+@derive(Eq)
+pub struct NetworkForm {
+    pub name: str = ""
+    pub workgroup: str = ""
+    pub manual: bool = false
+    pub ip: str = ""
+    pub subnet: str = ""
+    pub gateway: str = ""
+    pub dns1: str = ""
+    pub dns2: str = ""
+    /// Whether the Drobo has a frame size setting at all.
+    pub has_mtu: bool = false
+    pub custom_mtu: bool = false
+    pub mtu: str = ""
+}
+
+pub const DEFAULT_MTU: str = "1500"
+
+/// The element that holds the addresses: the first interface if they're listed, or IPConfig itself.
+priv fn address_node(n: Node) -> Option<Node> {
+    let .Some(i) = n.index("IPConfig") else { return .None }
+    let ip = n.kids[i].clone()
+    if ip.index("Interface0") is .Some(k) { return .Some(ip.kids[k].clone()) }
+    .Some(ip)
+}
+
+pub fn NetworkForm.read(n: Node) -> NetworkForm {
+    let f = NetworkForm { name: n.value("NasName"), workgroup: n.value("NasWorkgroup") }
+    if address_node(n) is .Some(ip) {
+        f.manual = ip.flag("IPConfigType")
+        f.ip = ip.value("IP")
+        f.subnet = ip.value("Subnet")
+        f.gateway = ip.value("Gateway")
+        f.dns1 = ip.value("DNS1")
+        f.dns2 = ip.value("DNS2")
+    }
+    if n.index("JumboFramesConfig") is .Some(j) {
+        f.has_mtu = true
+        f.custom_mtu = n.kids[j].flag("Enabled")
+        f.mtu = n.kids[j].value("MTUSize")
+    }
+    f
+}
+
+pub fn NetworkForm.write(f: NetworkForm, mut n: Node) {
+    n.set("NasName", f.name)
+    n.set("NasWorkgroup", f.workgroup)
+    let i = n.at("IPConfig")
+    if n.kids[i].index("Interface0") is .Some(k) { write_addresses(f, mut n.kids[i].kids[k]) } else { write_addresses(f, mut n.kids[i]) }
+    if f.has_mtu {
+        let j = n.at("JumboFramesConfig")
+        n.kids[j].set_flag("Enabled", f.custom_mtu)
+        if f.custom_mtu { n.kids[j].set("MTUSize", f.mtu) }
+    }
+}
+
+priv fn write_addresses(f: NetworkForm, mut n: Node) {
+    n.set_flag("IPConfigType", f.manual)
+    // With automatic addresses these hold what the router gave out, which isn't ours to change.
+    if f.manual {
+        n.set("IP", f.ip)
+        n.set("Subnet", f.subnet)
+        n.set("Gateway", f.gateway)
+        n.set("DNS1", f.dns1)
+        n.set("DNS2", f.dns2)
+    }
+}
+
+/// What reading this form back should give once it's saved.
+pub fn NetworkForm.settled(f: NetworkForm) -> NetworkForm {
+    let out = f.clone()
+    if !f.manual {
+        out.ip = ""
+        out.subnet = ""
+        out.gateway = ""
+        out.dns1 = ""
+        out.dns2 = ""
+    }
+    if !f.custom_mtu { out.mtu = "" }
+    out
+}
+
+pub fn NetworkForm.problem(f: NetworkForm) -> Option<str> {
+    if f.name.len() == 0 || f.name.len() > 15 { return .Some("The name must be 1 to 15 characters long.") }
+    for i in 0..f.name.len() {
+        let c = f.name.byte(i)
+        if !is_alnum(c) && c != '-' && c != '_' { return .Some("The name can only have letters, digits, hyphens and underscores.") }
+    }
+    if f.name.byte(0) == '-' || f.name.byte(f.name.len() - 1) == '-' { return .Some("The name can't start or end with a hyphen.") }
+    if f.workgroup.trim().len() == 0 || f.workgroup.len() > 15 { return .Some("The workgroup must be 1 to 15 characters long.") }
+    if f.manual {
+        let .Some(ip) = ipv4(f.ip) else { return .Some("The IP address must look like 192.168.1.20.") }
+        let .Some(mask) = ipv4(f.subnet) else { return .Some("The subnet mask must look like 255.255.255.0.") }
+        let .Some(gateway) = ipv4(f.gateway) else { return .Some("The router address must look like 192.168.1.1.") }
+        if !is_mask(mask) { return .Some("That isn't a subnet mask. Most home networks use 255.255.255.0.") }
+        let host = ip & ~mask & 0xFFFF_FFFF
+        if host == 0 || host == ~mask & 0xFFFF_FFFF || ip >> 24 == 0 || ip >> 24 == 127 || ip >> 24 >= 224 { return .Some("A device can't use that IP address.") }
+        if ip & mask != gateway & mask { return .Some("The IP address and the router must be on the same network, or this Mac won't be able to reach the Drobo.") }
+        if ip == gateway { return .Some("The Drobo can't have the router's address.") }
+        if ipv4(f.dns1) is .None { return .Some("The first DNS server must look like 192.168.1.1.") }
+        if f.dns2.len() > 0 && ipv4(f.dns2) is .None { return .Some("The second DNS server must look like 192.168.1.1, or be left empty.") }
+    }
+    if f.has_mtu && f.custom_mtu {
+        let mtu = std.num.parse_u64(f.mtu) ?? 0
+        if mtu < 1500 || mtu > 9000 { return .Some("The frame size must be from 1500 to 9000.") }
+    }
+    .None
+}
+
+priv fn ipv4(s: str) -> Option<u64> {
+    let ip = std.sys.Ipv4Addr.parse(s) catch { _ => return .None }
+    .Some(ip.bits().to_u64())
+}
+
+/// Ones and then zeros, with room for at least two devices.
+priv fn is_mask(m: u64) -> bool {
+    let zeros = ~m & 0xFFFF_FFFF
+    m != 0 && zeros & (zeros + 1) == 0 && zeros >= 3
+}
+
+// Administrator
+
+@derive(Eq)
+pub struct AdminForm {
+    pub username: str = ""
+    /// Empty to keep the current password.
+    pub password: str = ""
+    pub again: str = ""
+    pub apps: bool = false
+}
+
+pub fn AdminForm.read(admin: Node, apps: Node) -> AdminForm { AdminForm { username: admin.value("UserName"), apps: apps.flag("Enabled") } }
+
+pub fn AdminForm.write(f: AdminForm, mut admin: Node, mut apps: Node, serial: str) {
+    admin.set("UserName", f.username)
+    if f.password.len() > 0 { set_password(mut admin, f.password, serial) }
+    apps.set_flag("Enabled", f.apps)
+}
+
+pub fn AdminForm.settled(f: AdminForm) -> AdminForm { AdminForm { username: f.username.clone(), apps: f.apps } }
+
+pub fn AdminForm.problem(f: AdminForm, users: [UserForm]) -> Option<str> {
+    let u = f.username
+    if u.trim().len() == 0 { return .Some("Enter an administrator name.") }
+    if u.len() > 32 { return .Some("The administrator name can be at most 32 characters.") }
+    if u.contains(" ") { return .Some("The administrator name can't have spaces.") }
+    if is_reserved(u, ["root", "nobody", "Public", "Everyone", "AllUsers"]) { return .Some("The Drobo keeps the name $u for itself.") }
+    for s in users {
+        if ascii_lower(s.name) == ascii_lower(u) { return .Some("$u is already the name of a user.") }
+    }
+    if f.password.len() > 0 || f.again.len() > 0 {
+        if f.password != f.again { return .Some("The two passwords are different.") }
+        return password_problem(f.password)
+    }
+    .None
+}
+
+pub fn password_problem(p: str) -> Option<str> {
+    if p.len() == 0 { return .Some("Enter a password.") }
+    if p.len() > 32 { return .Some("The password can be at most 32 characters.") }
+    if p.trim().len() != p.len() { return .Some("The password can't start or end with a space.") }
+    .None
+}
+
+priv fn is_reserved(name: str, list: [str]) -> bool {
+    for r in list {
+        if ascii_lower(r) == ascii_lower(name) { return true }
+    }
+    false
+}
+
+// Shares and users
+
+@derive(Eq)
+pub struct UserForm {
+    pub name: str = ""
+    /// The name on the Drobo, or empty for a user who isn't there yet.
+    pub was: str = ""
+    /// Empty to keep the current password.
+    pub password: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Access { None, Read, Write }
+
+@derive(Eq)
+pub struct Grant {
+    pub user: str
+    pub access: Access
+}
+
+@derive(Eq)
+pub struct ShareForm {
+    pub name: str = ""
+    /// The name on the Drobo, or empty for a share that isn't there yet.
+    pub was: str = ""
+    pub volume: str = ""
+    pub time_machine: bool = false
+    pub max_gb: str = ""
+    pub grants: Vec<Grant> = []
+}
+
+@derive(Eq)
+pub struct SharesForm {
+    pub users: Vec<UserForm> = []
+    pub shares: Vec<ShareForm> = []
+}
+
+pub const EVERYONE: str = "Everyone"
+const MAX_SHARES: u64 = 32
+const MAX_USERS: u64 = 32
+
+pub fn SharesForm.read(n: Node) -> SharesForm {
+    let f = SharesForm {}
+    if n.index("UserList") is .Some(i) {
+        for u in n.kids[i].kids {
+            if u.name == "User" { f.users.push(UserForm { name: u.value("Username"), was: u.value("Username") }) }
+        }
+    }
+    if n.index("Shares") is .Some(i) {
+        for s in n.kids[i].kids {
+            if s.name != "Share" { continue }
+            let share = ShareForm {
+                name: s.value("ShareName"),
+                was: s.value("ShareName"),
+                volume: s.value("VolumeName"),
+                time_machine: s.flag("TimeMachineEnabled"),
+                max_gb: whole(s.value("ShareMaxTMSizeGB")),
+            }
+            if s.index("ShareUsers") is .Some(k) {
+                for g in s.kids[k].kids {
+                    if g.name == "ShareUser" { share.grants.push(Grant { user: g.value("ShareUsername"), access: if g.flag("ShareUserAccess") { .Write } else { .Read } }) }
+                }
+            }
+            f.shares.push(move share)
+        }
+    }
+    f
+}
+
+pub fn ShareForm.access(s: ShareForm, user: str) -> Access {
+    for g in s.grants {
+        if g.user == user { return g.access }
+    }
+    .None
+}
+
+pub fn ShareForm.grant(mut s: ShareForm, user: str, access: Access) {
+    for i in 0..s.grants.len() {
+        if s.grants[i].user == user {
+            s.grants[i].access = access
+            return
+        }
+    }
+    s.grants.push(Grant { user: user.clone(), access })
+}
+
+/// The Drobo writes a limit of 1000 as 1000.000000.
+priv fn whole(gb: str) -> str {
+    let .Ok(dot) = try gb.find(".") else { return gb.clone() }
+    let zeros = true
+    for i in dot + 1..gb.len() {
+        if gb.byte(i) != '0' { zeros = false }
+    }
+    if zeros { gb[0..dot].clone() } else { gb.clone() }
+}
+
+/// Whose access to a share can be changed: everyone, each user, and anybody already on the list. The
+/// administrator can always open every share.
+pub fn SharesForm.people(f: SharesForm, share: u64, admin: str) -> Vec<str> {
+    let out: Vec<str> = [EVERYONE.clone()]
+    for u in f.users {
+        if u.name.len() > 0 && !out.contains(u.name) { out.push(u.name.clone()) }
+    }
+    if share < f.shares.len() {
+        for g in f.shares[share].grants {
+            if g.user != admin && !out.contains(g.user) { out.push(g.user.clone()) }
+        }
+    }
+    out
+}
+
+/// Gives a user a new name here and on every share that lists them.
+pub fn SharesForm.rename_user(mut f: SharesForm, at: u64, name: str) {
+    let old = f.users[at].name.clone()
+    f.users[at].name = name.clone()
+    if old.len() == 0 { return }
+    for i in 0..f.shares.len() {
+        for k in 0..f.shares[i].grants.len() {
+            if f.shares[i].grants[k].user == old { f.shares[i].grants[k].user = name.clone() }
+        }
+    }
+}
+
+pub fn SharesForm.remove_user(mut f: SharesForm, at: u64) {
+    let name = f.users[at].name.clone()
+    let _ = try f.users.remove(at)
+    for i in 0..f.shares.len() { f.shares[i].grants.retain({ g => g.user != name }) }
+}
+
+/// The names of shares on the Drobo that this form no longer has. Saving it erases their files.
+pub fn SharesForm.deleted_shares(f: SharesForm, base: Node) -> Vec<str> {
+    let out: Vec<str> = []
+    for old in SharesForm.read(base).shares {
+        let kept = false
+        for s in f.shares {
+            if s.was == old.was { kept = true }
+        }
+        if !kept { out.push(old.was.clone()) }
+    }
+    out
+}
+
+priv fn deleted_a_user(f: SharesForm, base: Node) -> bool {
+    for old in SharesForm.read(base).users {
+        let kept = false
+        for u in f.users {
+            if u.was == old.was { kept = true }
+        }
+        if !kept { return true }
+    }
+    false
+}
+
+pub fn SharesForm.write(f: SharesForm, mut n: Node, serial: str) {
+    let base = n.clone()
+    let users_at = n.at("UserList")
+    let old_users = std.mem.take(mut n.kids[users_at].kids)
+    for u in f.users {
+        let node = find_by(old_users, "Username", u.was) ?? Node { name: "User" }
+        node.set("Username", u.name)
+        if u.password.len() > 0 { set_password(mut node, u.password, serial) }
+        n.kids[users_at].kids.push(move node)
+    }
+    let shares_at = n.at("Shares")
+    let old_shares = std.mem.take(mut n.kids[shares_at].kids)
+    for s in f.shares {
+        let node = find_by(old_shares, "ShareName", s.was) ?? Node { name: "Share" }
+        node.set("ShareName", s.name)
+        if s.was.len() > 0 && s.was != s.name { node.set("OldShareName", s.was) }
+        // Some firmware leaves the volume out, and an existing share can't be moved anyway.
+        if s.was.len() == 0 { node.set("VolumeName", s.volume) }
+        node.set_flag("TimeMachineEnabled", s.time_machine)
+        let limit = if s.time_machine { s.max_gb } else { "0" }
+        // An unchanged limit stays exactly as the Drobo wrote it.
+        if (s.time_machine || s.was.len() == 0) && whole(node.value("ShareMaxTMSizeGB")) != limit { node.set("ShareMaxTMSizeGB", limit) }
+        write_grants(s, mut node)
+        n.kids[shares_at].kids.push(move node)
+    }
+    // The Drobo ignores a deletion that isn't confirmed.
+    n.remove("UserDeleteConfirm")
+    n.remove("ShareDeleteConfirm")
+    if deleted_a_user(f, base) { n.set("UserDeleteConfirm", "Y") }
+    if f.deleted_shares(base).len() > 0 { n.set("ShareDeleteConfirm", "Y") }
+}
+
+priv fn write_grants(s: ShareForm, mut node: Node) {
+    let at = node.at("ShareUsers")
+    let old = std.mem.take(mut node.kids[at].kids)
+    for g in s.grants {
+        if g.access is .None { continue }
+        let user = find_by(old, "ShareUsername", g.user) ?? Node { name: "ShareUser" }
+        user.set("ShareUsername", g.user)
+        user.set_flag("ShareUserAccess", g.access is .Write)
+        node.kids[at].kids.push(move user)
+    }
+}
+
+priv fn find_by(list: [Node], field: str, value: str) -> Option<Node> {
+    if value.len() == 0 { return .None }
+    for n in list {
+        if n.value(field) == value { return .Some(n.clone()) }
+    }
+    .None
+}
+
+/// What reading this form back should give once it's saved.
+pub fn SharesForm.settled(f: SharesForm) -> SharesForm {
+    let out = f.clone()
+    for i in 0..out.users.len() {
+        out.users[i].was = out.users[i].name.clone()
+        out.users[i].password = ""
+    }
+    for i in 0..out.shares.len() {
+        out.shares[i].was = out.shares[i].name.clone()
+        out.shares[i].grants.retain({ g => !(g.access is .None) })
+        if !out.shares[i].time_machine && f.shares[i].was.len() == 0 { out.shares[i].max_gb = "0" }
+    }
+    out
+}
+
+/// `free` is the space left on the Drobo in bytes, or 0 if it isn't known.
+pub fn SharesForm.problem(f: SharesForm, admin: str, free: u64) -> Option<str> {
+    if f.users.len() > MAX_USERS { return .Some("The Drobo can have at most 32 users.") }
+    if f.shares.len() > MAX_SHARES { return .Some("The Drobo can have at most 32 shares.") }
+    for i in 0..f.users.len() {
+        let u = f.users[i]
+        if user_problem(u, admin) is .Some(why) { return .Some(why) }
+        for k in 0..i {
+            if ascii_lower(f.users[k].name) == ascii_lower(u.name) { return .Some("There are two users called ${u.name}.") }
+        }
+    }
+    for i in 0..f.shares.len() {
+        let s = f.shares[i]
+        if share_name_problem(s.name) is .Some(why) { return .Some(why) }
+        for k in 0..f.shares.len() {
+            // Taking a name another share is giving up in the same save would confuse the Drobo.
+            if k != i && (ascii_lower(f.shares[k].name) == ascii_lower(s.name) || ascii_lower(f.shares[k].was) == ascii_lower(s.name)) { return .Some("${s.name} is already the name of a share. If you're swapping names, save one change at a time.") }
+        }
+        if s.was.len() == 0 && s.volume.len() == 0 { return .Some("${s.name} isn't on a volume.") }
+        if s.time_machine {
+            let gb = std.num.parse_f64(s.max_gb) ?? 0.0
+            if !(gb >= 1.0 && gb < 1_000_000_000.0) { return .Some("Enter how many GB Time Machine can use on ${s.name}.") }
+            if s.was.len() == 0 && free > 0 && gb >= (free / GB).to_f64() { return .Some("The Drobo has only ${size_text(free)} free. Time Machine's limit on ${s.name} must be less than that.") }
+        }
+    }
+    .None
+}
+
+priv fn user_problem(u: UserForm, admin: str) -> Option<str> {
+    if u.name.len() == 0 { return .Some("Every user needs a name.") }
+    // A name the Drobo already has is one it accepts.
+    if u.name != u.was {
+        if u.name.len() > 32 { return .Some("A user name can be at most 32 characters.") }
+        for i in 0..u.name.len() {
+            let c = u.name.byte(i)
+            if !is_alnum(c) && c != '.' && c != '_' { return .Some("User names can only have letters, digits, dots and underscores.") }
+        }
+        if !is_alnum(u.name.byte(0)) { return .Some("User names must start with a letter or digit.") }
+        if is_reserved(u.name, ["Guest", "avahi", "root", "nobody", "Public", "Admin", "Everyone", "AllUsers"]) { return .Some("The Drobo keeps the name ${u.name} for itself.") }
+        if admin.len() > 0 && ascii_lower(admin) == ascii_lower(u.name) { return .Some("${u.name} is the administrator's name.") }
+    }
+    if u.was.len() == 0 && u.password.len() == 0 { return .Some("${u.name} needs a password.") }
+    if u.password.len() > 0 { return password_problem(u.password) }
+    .None
+}
+
+pub fn share_name_problem(name: str) -> Option<str> {
+    if name.len() == 0 { return .Some("Every share needs a name.") }
+    if name.len() > 27 { return .Some("A share name can be at most 27 characters.") }
+    if name.starts_with(".") || name.ends_with(".") { return .Some("A share name can't start or end with a dot.") }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c <= ' ' || c == '%' || c == '<' || c == '>' || c == ':' || c == '\\' || c == '/' || c == '|' || c == '?' || c == '*' || c == '"' { return .Some("A share name can't have spaces or any of % < > : \\ / | ? * \"") }
+    }
+    if ascii_lower(name) == "droboapps" { return .Some("The Drobo keeps the name DroboApps for itself.") }
+    .None
+}
+
+priv fn is_alnum(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }

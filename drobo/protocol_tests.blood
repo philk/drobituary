@@ -1,0 +1,79 @@
+namespace drobo
+
+test "command frames have the layout Drobo Dashboard sends" {
+    let f = command_frame("0db123456789", .SetBrightness, [0, 59])
+    let b = f.view_of()
+    assert b.len() == 16 + 201 + 2
+    assert lossy(b[0..8]) == "DRINETTM"
+    assert b[8] == 3 && b[9] == 1 && b[10] == 0 && b[11] == 0
+    assert be(b, 12, 4) == 203
+    assert b[16] == 0x26
+    assert lossy(b[17..29]) == "0db123456789"
+    for i in 29..217u64 { assert b[i] == 0 }
+    assert b[218] == 59
+}
+
+test "login carries the serial twice" {
+    let f = login_frame("0db123456789")
+    let b = f.view_of()
+    assert b.len() == 16 + 220
+    assert b[8] == 7
+    assert lossy(b[16..28]) == "0db123456789"
+    assert lossy(b[36..48]) == "0db123456789"
+    let long = login_frame("0db1234567890123456789")
+    assert long.len() == 16 + 220
+    assert long.view_of()[35] == 0
+}
+
+test "headers" {
+    let out = std.bytes.Bytes.new()
+    put_header(mut out, 0x87, 5, 70000)
+    assert read_header(out) == .Some(Header { kind: 0x87, status: 5, len: 70000 })
+    assert read_header(out.view_of()[0..15]) is .None
+    let feed = std.bytes.of_str("DRINASD\0")
+    for b in [1u8, 1, 0, 0, 0, 0, 1, 0] { feed.push(b) }
+    assert (read_header(feed) ?? Header { kind: 0, status: 0, len: 0 }).len == 256
+    assert read_header(std.bytes.of_str("HTTP/1.1 200 OK\r\n")) is .None
+}
+
+test "disk settings keep the other feature bits and a chosen delay" {
+    let p = DiskPolicy { features: 0xF0, spin_down_minutes: 0 }
+    let on = p.with(true, true)
+    assert on == DiskPolicy { features: 0xF3, spin_down_minutes: 14 }
+    assert DiskPolicy.parse(on.bytes()) == .Some(on)
+    assert on.bytes().len() == 39
+    assert on.with(true, false) == DiskPolicy { features: 0xF1, spin_down_minutes: 0 }
+    assert (DiskPolicy { features: 2, spin_down_minutes: 60 }).with(false, true).spin_down_minutes == 60
+    assert DiskPolicy.parse([1, 2, 3]) is .None
+}
+
+test "brightness steps round-trip" {
+    for step in 1..=10u64 { assert brightness_step(brightness_value(step)) == step }
+    assert brightness_step(0) == 10
+    assert brightness_step(60) == 10
+    assert brightness_step(3) == 3
+}
+
+test "time goes out as a signed offset" {
+    let b = time_payload(0x01020304, -300)
+    assert b.len() == 6
+    assert be(b, 0, 4) == 0x01020304
+    assert be(b, 4, 2) == 65236
+}
+
+test "passwords are concealed and revealed" {
+    let key = settings_key("0DB123456789")
+    assert key.len() == 16
+    assert lossy(key.view_of()[0..9]) == "123456789"
+    assert settings_key("0DBABCDEF012") == settings_key("0dbabcdef012")
+    let long = "p".clone()
+    for _ in 0..130u64 { long.push("x") }
+    for p in ["hunter2", "", "pässword <&>", long.clone()] {
+        let hidden = conceal(p, key)
+        assert reveal(hidden, key) == .Some(p.clone())
+    }
+    // 128 bytes are 172 characters of base64.
+    assert conceal("hunter2", key).len() == 172
+    assert conceal(long, key).len() == 344
+    assert reveal("not base64!", key) is .None
+}

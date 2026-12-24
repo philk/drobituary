@@ -1,0 +1,206 @@
+/// The bytes the Drobo FS and Drobo Dashboard exchange. See README.md, "The protocol", for where each
+/// part comes from and how sure it is.
+namespace drobo
+
+pub const STATUS_PORT: u16 = 5000
+pub const COMMAND_PORT: u16 = 5001
+
+pub const HEADER_LEN: u64 = 16
+/// The Drobo keeps the serial in a fixed field of this many bytes, the last of which is NUL.
+const SERIAL_FIELD: u64 = 200
+const LOGIN_SERIAL_FIELD: u64 = 20
+pub const PRO_CONFIG_LEN: u64 = 39
+
+/// Most settings answers are a few kilobytes. Anything past this is not an answer to wait for.
+pub const MAX_REPLY: u64 = 4_194_304
+/// Diagnostics are logs, which can be large.
+pub const MAX_DIAGNOSTICS: u64 = 268_435_456
+
+pub const TYPE_LOGIN: u8 = 0x07
+pub const TYPE_LOGIN_REPLY: u8 = 0x87
+pub const TYPE_DEVICE: u8 = 0x03
+pub const TYPE_BOX: u8 = 0x04
+pub const TYPE_CREDENTIALS: u8 = 0x84
+
+/// What a device command does. Every one of them carries the Drobo's serial.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    BlinkLights
+    Standby
+    Diagnostics
+    EraseEverything
+    SetConfig
+    GetNetwork
+    GetShares
+    GetAdmin
+    GetApps
+    ShutDown
+    Restart
+    Refresh
+    SetBrightness
+    GetBrightness
+    GetDeviceConfig
+    SetDeviceConfig
+}
+
+pub fn Command.byte(c: Command) -> u8 {
+    match c {
+        .BlinkLights => 0x00
+        .Standby => 0x04
+        .Diagnostics => 0x09
+        .EraseEverything => 0x16
+        .SetConfig => 0x17
+        .GetNetwork => 0x18
+        .GetShares => 0x19
+        .GetAdmin => 0x20
+        .GetApps => 0x21
+        .ShutDown => 0x22
+        .Restart => 0x23
+        .Refresh => 0x25
+        .SetBrightness => 0x26
+        .GetBrightness => 0x27
+        .GetDeviceConfig => 0x29
+        .SetDeviceConfig => 0x2A
+    }
+}
+
+pub const BOX_CHALLENGE: u8 = 0x10
+pub const BOX_SET_TIME: u8 = 0x11
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub kind: u8
+    pub status: u8
+    pub len: u64
+}
+
+/// A 16-byte header: "DRINETTM", the type, version 1, the status, a zero, and the payload's length.
+pub fn put_header(mut out: std.bytes.Bytes, kind: u8, status: u8, len: u64) {
+    out.push_str("DRINETTM")
+    out.push_byte(kind)
+    out.push_byte(1)
+    out.push_byte(status)
+    out.push_byte(0)
+    out.push_u32_be(len.to_u32())
+}
+
+/// Reads a header, or nothing if the bytes aren't one. The status feed may start "DRINASD" instead.
+pub fn read_header(b: [u8]) -> Option<Header> {
+    if b.len() < HEADER_LEN { return .None }
+    let magic = b[0..8]
+    if !magic.eq(std.bytes.of_str("DRINETTM")) && !magic.eq(std.bytes.of_str("DRINASD\0")) { return .None }
+    .Some(Header { kind: b[8], status: b[10], len: be(b, 12, 4) })
+}
+
+/// `n` bytes at `at` as a big-endian number.
+pub fn be(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + n { v = v * 256 + b[i].to_u64() }
+    v
+}
+
+/// `text` in a field of `width` bytes that always ends in NUL.
+priv fn put_field(mut out: std.bytes.Bytes, text: str, width: u64) {
+    let n = std.num.min(text.len(), width - 1)
+    for i in 0..n { out.push_byte(text.byte(i)) }
+    for _ in n..width { out.push_byte(0) }
+}
+
+/// Opens a command session with the Drobo that has this serial. It carries no password.
+pub fn login_frame(serial: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_header(mut out, TYPE_LOGIN, 0, LOGIN_SERIAL_FIELD + SERIAL_FIELD)
+    put_field(mut out, serial, LOGIN_SERIAL_FIELD)
+    put_field(mut out, serial, SERIAL_FIELD)
+    out
+}
+
+pub fn command_frame(serial: str, c: Command, extra: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_header(mut out, TYPE_DEVICE, 0, 1 + SERIAL_FIELD + extra.len())
+    out.push_byte(c.byte())
+    put_field(mut out, serial, SERIAL_FIELD)
+    out.push_bytes(extra)
+    out
+}
+
+pub fn box_frame(command: u8, extra: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_header(mut out, TYPE_BOX, 0, 1 + extra.len())
+    out.push_byte(command)
+    out.push_bytes(extra)
+    out
+}
+
+/// Seconds since 1970 and how many minutes local time is ahead of GMT, as a signed 16-bit number.
+pub fn time_payload(unix: u64, offset_minutes: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(unix.to_u32())
+    out.push_u16_be(((offset_minutes + 65536) % 65536).to_u64().to_u16())
+    out
+}
+
+/// Text with the NUL the Drobo expects after a document.
+pub fn nul_ended(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out.push_byte(0)
+    out
+}
+
+/// The disk settings, from a 39-byte record in which the FS uses only these two fields.
+@derive(Copy, Eq, Show)
+pub struct DiskPolicy {
+    pub features: u64
+    pub spin_down_minutes: u64
+}
+
+const FEATURE_DUAL_REDUNDANCY: u64 = 1
+const FEATURE_SPIN_DOWN: u64 = 2
+/// What Drobo Dashboard writes when spin-down is on.
+const SPIN_DOWN_MINUTES: u64 = 14
+
+pub fn DiskPolicy.parse(b: [u8]) -> Option<DiskPolicy> {
+    if b.len() < PRO_CONFIG_LEN { return .None }
+    .Some(DiskPolicy { features: be(b, 1, 8), spin_down_minutes: be(b, 9, 2) })
+}
+
+/// The record to send. Drobo Dashboard writes zeros in the fields the FS doesn't use, so this does too.
+pub fn DiskPolicy.bytes(p: DiskPolicy) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_u64_be(p.features)
+    out.push_u16_be(p.spin_down_minutes.to_u16())
+    while out.len() < PRO_CONFIG_LEN { out.push_byte(0) }
+    out
+}
+
+pub fn DiskPolicy.dual_redundancy(p: DiskPolicy) -> bool { p.features & FEATURE_DUAL_REDUNDANCY != 0 }
+pub fn DiskPolicy.spins_down(p: DiskPolicy) -> bool { p.spin_down_minutes > 0 }
+
+/// The same policy with the two choices changed and every other feature bit kept.
+pub fn DiskPolicy.with(p: DiskPolicy, dual: bool, spin_down: bool) -> DiskPolicy {
+    let features = p.features & ~(FEATURE_DUAL_REDUNDANCY | FEATURE_SPIN_DOWN)
+    if dual { features |= FEATURE_DUAL_REDUNDANCY }
+    if spin_down { features |= FEATURE_SPIN_DOWN }
+    // A delay somebody already chose stays as it is.
+    let minutes = if !spin_down { 0 } else if p.spin_down_minutes > 0 { p.spin_down_minutes } else { SPIN_DOWN_MINUTES }
+    DiskPolicy { features, spin_down_minutes: minutes }
+}
+
+pub const MAX_BRIGHTNESS: u64 = 10
+
+/// The Drobo's own value for each of Drobo Dashboard's ten brightness steps.
+priv fn brightness_values() -> [u64; 10] { [1, 2, 5, 7, 9, 11, 15, 25, 40, 59] }
+
+/// 1 to 10 from the Drobo's value: the nearest step at or above it. 0 and 60 both mean full.
+pub fn brightness_step(raw: u64) -> u64 {
+    if raw == 0 { return MAX_BRIGHTNESS }
+    let values = brightness_values()
+    for i in 0..MAX_BRIGHTNESS {
+        if raw <= values[i] { return i + 1 }
+    }
+    MAX_BRIGHTNESS
+}
+
+pub fn brightness_value(step: u64) -> u64 { brightness_values()[std.num.clamp(step, 1, MAX_BRIGHTNESS) - 1] }

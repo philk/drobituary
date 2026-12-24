@@ -1,0 +1,180 @@
+namespace drobo
+
+const SERIAL: str = "0db123456789"
+
+test "network form round-trips and leaves automatic addresses alone" {
+    // The FS keeps the address right in IPConfig. Other models have a list of interfaces.
+    let base = Section.Network.parse(std.bytes.of_str("<DRINasNetworkConfig><NasName>Drobo-FS</NasName><NasWorkgroup>WORKGROUP</NasWorkgroup><IPConfig><NumInterface>1</NumInterface><Interface0><IPConfigType>0</IPConfigType><IP>192.168.1.40</IP><Subnet>255.255.255.0</Subnet><Gateway>192.168.1.1</Gateway><DNS1>192.168.1.1</DNS1><DNS2></DNS2></Interface0></IPConfig></DRINasNetworkConfig>"))?
+    let f = NetworkForm.read(base)
+    assert f.name == "Drobo-FS" && f.workgroup == "WORKGROUP" && !f.manual && f.ip == "192.168.1.40"
+    let same = base.clone()
+    f.write(mut same)
+    assert same.render() == base.render()
+    f.manual = true
+    f.ip = "192.168.1.50"
+    let n = base.clone()
+    f.write(mut n)
+    assert n.render().contains("<Interface0><IPConfigType>1</IPConfigType><IP>192.168.1.50</IP>")
+    assert NetworkForm.read(n).settled() == f.settled()
+}
+
+test "network form reads addresses that aren't in an interface list" {
+    let n = Node.parse(std.bytes.of_str("<DRINasNetworkConfig><NasName>d</NasName><IPConfig><IPConfigType>1</IPConfigType><IP>10.0.0.2</IP></IPConfig></DRINasNetworkConfig>"))?.kids[0].clone()
+    let f = NetworkForm.read(n)
+    assert f.manual && f.ip == "10.0.0.2" && !f.has_mtu
+    f.ip = "10.0.0.3"
+    f.write(mut n)
+    assert n.render().contains("<IPConfig><IPConfigType>1</IPConfigType><IP>10.0.0.3</IP>")
+    assert !n.render().contains("Jumbo")
+}
+
+test "network problems" {
+    let ok = NetworkForm { name: "Drobo-FS", workgroup: "WORKGROUP", manual: true, ip: "192.168.1.40", subnet: "255.255.255.0", gateway: "192.168.1.1", dns1: "8.8.8.8" }
+    assert ok.problem() is .None
+    assert (NetworkForm { name: "", ..ok.clone() }).problem() is .Some(_)
+    assert (NetworkForm { name: "sixteencharacter", ..ok.clone() }).problem() is .Some(_)
+    assert (NetworkForm { name: "has space", ..ok.clone() }).problem() is .Some(_)
+    assert (NetworkForm { workgroup: " ", ..ok.clone() }).problem() is .Some(_)
+    for ip in ["192.168.1", "192.168.2.40", "192.168.1.0", "192.168.1.255", "192.168.1.1", "127.0.0.1", "300.1.1.1"] {
+        assert (NetworkForm { ip: ip.clone(), ..ok.clone() }).problem() is .Some(_)
+    }
+    for mask in ["255.0.255.0", "0.0.0.0", "255.255.255.255", "x"] {
+        assert (NetworkForm { subnet: mask.clone(), ..ok.clone() }).problem() is .Some(_)
+    }
+    assert (NetworkForm { dns2: "nope", ..ok.clone() }).problem() is .Some(_)
+    let jumbo = NetworkForm { has_mtu: true, custom_mtu: true, mtu: "9000", ..ok.clone() }
+    assert jumbo.problem() is .None
+    assert (NetworkForm { mtu: "9001", ..jumbo.clone() }).problem() is .Some(_)
+    assert (NetworkForm { mtu: "", ..jumbo.clone() }).problem() is .Some(_)
+}
+
+test "admin form only touches the password when there's a new one" {
+    let p = Practice.new()
+    let f = AdminForm.read(p.admin, p.apps)
+    assert f.username == "admin" && f.apps
+    let admin = p.admin.clone()
+    let apps = p.apps.clone()
+    f.username = "boss"
+    f.write(mut admin, mut apps, SERIAL)
+    assert admin.value("Password") == p.admin.value("Password")
+    f.password = "new one"
+    f.write(mut admin, mut apps, SERIAL)
+    assert reveal(admin.value("Password"), settings_key(SERIAL)) == .Some("new one")
+    assert admin.flag("EncryptedPassword") && admin.flag("ValidPassword")
+}
+
+test "admin problems" {
+    let users = SharesForm.read(Practice.new().shares).users
+    let ok = AdminForm { username: "admin" }
+    assert ok.problem(users) is .None
+    for name in ["", "a b", "root", "everyone", "SAM"] {
+        assert (AdminForm { username: name.clone(), ..ok.clone() }).problem(users) is .Some(_)
+    }
+    assert (AdminForm { password: "a", again: "b", ..ok.clone() }).problem(users) is .Some(_)
+    assert (AdminForm { password: " a", again: " a", ..ok.clone() }).problem(users) is .Some(_)
+    assert (AdminForm { password: "a", again: "a", ..ok.clone() }).problem(users) is .None
+}
+
+test "saving shares without changes writes back what was there" {
+    let base = Practice.new().shares
+    let n = base.clone()
+    let f = SharesForm.read(base)
+    f.write(mut n, SERIAL)
+    assert n.render() == base.render()
+    assert f.problem("admin", 0) is .None
+    assert f.settled() == f
+}
+
+test "deleting a share or user is confirmed to the Drobo, and only then" {
+    let base = Practice.new().shares
+    let f = SharesForm.read(base)
+    let _ = f.shares.remove(1)?
+    assert f.deleted_shares(base) == ["Photos"]
+    let n = base.clone()
+    f.write(mut n, SERIAL)
+    assert n.value("ShareDeleteConfirm") == "Y" && !n.has("UserDeleteConfirm")
+    let g = SharesForm.read(base)
+    g.remove_user(0)
+    assert g.shares[1].access("sam") is .None
+    assert g.shares[1].access("kim") is .Read
+    let m = base.clone()
+    g.write(mut m, SERIAL)
+    assert m.value("UserDeleteConfirm") == "Y" && !m.has("ShareDeleteConfirm")
+    // A confirmation left over from another save goes away.
+    let clean = m.clone()
+    SharesForm.read(m).write(mut clean, SERIAL)
+    assert !clean.has("UserDeleteConfirm")
+}
+
+test "renaming" {
+    let base = Practice.new().shares
+    let f = SharesForm.read(base)
+    f.shares[1].name = "Pictures"
+    f.rename_user(0, "alex")
+    assert f.problem("admin", 0) is .None
+    assert f.deleted_shares(base).len() == 0
+    let n = base.clone()
+    f.write(mut n, SERIAL)
+    let text = n.render()
+    assert text.contains("<ShareName>Pictures</ShareName>") && text.contains("<OldShareName>Photos</OldShareName>")
+    assert !text.contains("sam") && text.contains("<ShareUsername>alex</ShareUsername>")
+    assert !n.has("ShareDeleteConfirm") && !n.has("UserDeleteConfirm")
+    // Unknown fields come along.
+    assert text.contains("<ConfigVersionBasis>7</ConfigVersionBasis>") && text.contains("<ShareState>0</ShareState>")
+}
+
+test "access levels" {
+    let base = Practice.new().shares
+    let f = SharesForm.read(base)
+    assert f.shares[0].access("Everyone") is .Write
+    f.shares[0].grant("Everyone", .None)
+    f.shares[0].grant("kim", .Read)
+    let n = base.clone()
+    f.write(mut n, SERIAL)
+    let back = SharesForm.read(n)
+    assert back.shares[0].access("Everyone") is .None
+    assert back.shares[0].access("kim") is .Read
+    assert back == f.settled()
+    assert f.people(0, "admin") == ["Everyone", "sam", "kim"]
+}
+
+test "share and user problems" {
+    let base = Practice.new().shares
+    let f = SharesForm.read(base)
+    for name in ["", "two words", "a/b", ".hidden", "dot.", "DroboApps", "photos", "abcdefghijklmnopqrstuvwxyz12"] {
+        let g = f.clone()
+        g.shares[0].name = name.clone()
+        assert g.problem("admin", 0) is .Some(_)
+    }
+    for name in ["", "_x", "a b", "guest", "KIM", "boss"] {
+        let g = f.clone()
+        g.users[0].name = name.clone()
+        assert g.problem("boss", 0) is .Some(_)
+    }
+    let new_user = f.clone()
+    new_user.users.push(UserForm { name: "lee" })
+    assert new_user.problem("admin", 0) is .Some(_)
+    new_user.users[2].password = "pw"
+    assert new_user.problem("admin", 0) is .None
+    let tm = f.clone()
+    tm.shares.push(ShareForm { name: "TM", volume: "Volume1", time_machine: true, max_gb: "500" })
+    assert tm.problem("admin", 600 * GB) is .None
+    assert tm.problem("admin", 500 * GB) is .Some(_)
+    tm.shares[3].max_gb = "0"
+    assert tm.problem("admin", 0) is .Some(_)
+}
+
+test "shares written the way real Drobos write them are understood and left alone" {
+    let text = "<DRIShareConfig><UserList/><Shares><Share><ShareName>TM</ShareName><TimeMachineEnabled>1</TimeMachineEnabled><ShareMaxTMSizeGB>1000.000000</ShareMaxTMSizeGB><ShareUsers/></Share></Shares></DRIShareConfig>"
+    let n = Section.Shares.parse(std.bytes.of_str(text))?
+    let f = SharesForm.read(n)
+    assert f.shares[0].max_gb == "1000" && f.problem("admin", 0) is .None
+    let next = n.clone()
+    f.write(mut next, "serial")
+    assert next.render() == n.render()
+    f.shares[0].max_gb = "500"
+    f.write(mut next, "serial")
+    assert next.render().contains("<ShareMaxTMSizeGB>500<")
+    f.shares[0].max_gb = "0"
+    assert f.problem("admin", 0) is .Some(_)
+}

@@ -1,0 +1,10 @@
+/// The Linux daemon: watches a Drobo, answers Prometheus and sends alerts. It runs on a Mac too.
+Package {
+    name: "drobo_exporter"
+    version: "0.2.0"
+    entry: "drobo_exporter.main"
+    deps: [
+        Dep { name: "drobo" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

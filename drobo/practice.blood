@@ -1,0 +1,262 @@
+/// A stand-in Drobo FS that answers on this computer. The tests talk to it, and so does `drobo-admin --practice`.
+/// Its answers have the shape a real FS with firmware 1.2.7 gives. How it takes changes is still a guess.
+namespace drobo
+
+pub struct Practice {
+    pub serial: str = "0db0fakeserial0"
+    pub code: u64 = 0x8000
+    pub policy: DiskPolicy = DiskPolicy { features: 0x4, spin_down_minutes: 0 }
+    pub brightness: u64 = 40
+    pub network: Node
+    pub admin: Node
+    pub apps: Node
+    pub shares: Node
+    /// Every command byte that arrived, in order. Heartbeats aren't recorded.
+    pub heard: Vec<u8> = []
+    pub unix_time: u64 = 0
+    pub sign_in_name: str = "admin"
+    pub sign_in_password: str = "practice"
+    pub signed_in: bool = false
+    /// Commands to refuse, and commands to carry out and then hang up on without a word.
+    pub refuse: Vec<u8> = []
+    pub hang_up: Vec<u8> = []
+    /// End the session after this command, once it's been answered.
+    pub leave_after: Vec<u8> = []
+    pub sessions: u64 = 0
+    /// Bays that differ from a healthy drive: the bay's index and its state code.
+    pub bays: Vec<(u64, u64)> = []
+}
+
+priv fn parsed(text: str) -> Node {
+    let doc = Node.parse(std.bytes.of_str(text)) ?? Node { name: "" }
+    doc.kids.pop() ?? Node { name: "" }
+}
+
+pub fn Practice.new() -> Practice {
+    let network = parsed("<DRINasNetworkConfig><Version>1</Version><NasName>Drobo-FS</NasName><NasWorkgroup>WORKGROUP</NasWorkgroup><IPConfig><IPConfigType>0</IPConfigType><IP>192.168.1.40</IP><Subnet>255.255.255.0</Subnet><Gateway>192.168.1.1</Gateway><DNS1>192.168.1.1</DNS1><DNS2></DNS2></IPConfig><JumboFramesConfig><Enabled>0</Enabled><MTUSize>1500</MTUSize></JumboFramesConfig></DRINasNetworkConfig>")
+    let shares = parsed("<DRIShareConfig><ConfigVersionBasis>7</ConfigVersionBasis><UserList><User><Username>sam</Username><Password>c2VjcmV0</Password><EncryptedPassword>1</EncryptedPassword><ValidPassword>1</ValidPassword></User><User><Username>kim</Username><Password>c2VjcmV0</Password><EncryptedPassword>1</EncryptedPassword><ValidPassword>1</ValidPassword></User></UserList><Shares><Share><ShareName>Public</ShareName><ShareState>0</ShareState><TimeMachineEnabled>0</TimeMachineEnabled><ShareMaxTMSizeGB>0.000000</ShareMaxTMSizeGB><ShareUsers><ShareUser><ShareUsername>Everyone</ShareUsername><ShareUserAccess>1</ShareUserAccess></ShareUser></ShareUsers></Share><Share><ShareName>Photos</ShareName><ShareState>0</ShareState><TimeMachineEnabled>0</TimeMachineEnabled><ShareMaxTMSizeGB>0.000000</ShareMaxTMSizeGB><ShareUsers><ShareUser><ShareUsername>sam</ShareUsername><ShareUserAccess>1</ShareUserAccess></ShareUser><ShareUser><ShareUsername>kim</ShareUsername><ShareUserAccess>0</ShareUserAccess></ShareUser></ShareUsers></Share><Share><ShareName>Backups</ShareName><ShareState>0</ShareState><TimeMachineEnabled>1</TimeMachineEnabled><ShareMaxTMSizeGB>1000.000000</ShareMaxTMSizeGB><ShareUsers><ShareUser><ShareUsername>sam</ShareUsername><ShareUserAccess>1</ShareUserAccess></ShareUser></ShareUsers></Share></Shares></DRIShareConfig>")
+    Practice {
+        network, shares,
+        admin: parsed("<DRINasAdminConfig><UserName>admin</UserName><Password>c2VjcmV0</Password><EncryptedPassword>1</EncryptedPassword><ValidPassword>1</ValidPassword></DRINasAdminConfig>"),
+        apps: parsed("<DRINasDroboAppsConfig><Enabled>1</Enabled></DRINasDroboAppsConfig>"),
+    }
+}
+
+/// The document the status feed sends, five bays with four drives in them.
+pub fn Practice.status_xml(p: Practice) -> str {
+    let n = Node { name: "ESATMUpdate" }
+    n.set("mESAUpdateSignature", "ESAINFO")
+    n.set("mESAID", p.serial)
+    n.set("mSerial", p.serial)
+    n.set("mName", p.network.value("NasName"))
+    n.set("mVersion", "1.2.7 [4.45.10288]")
+    n.set("mStatus", std.text.show(p.code))
+    n.set("mRelayoutCount", if p.code & 0x200 != 0 { "4711" } else { "0" })
+    n.set("mTotalCapacityProtected", "5429000000000")
+    n.set("mUsedCapacityProtected", "3127104000000")
+    n.set("mFreeCapacityProtected", "2301896000000")
+    n.set("mYellowThreshold", "8500")
+    n.set("mRedThreshold", "9500")
+    n.set("DNASStatus", "6")
+    n.set("mSlotCountExp", "5")
+    let slots = n.at("mSlotsExp")
+    for i in 0..5u64 {
+        let code: u64 = if i == 4 { 0x80 } else { 3 }
+        for (bay, now) in p.bays { if bay == i { code = now } }
+        let s = Node { name: "n$i" }
+        s.set("mSlotNumber", "$i")
+        s.set("mStatus", "$code")
+        s.set("mESAID", "")
+        s.set("mMake", "")
+        s.set("mModel", "")
+        s.set("mPhysicalCapacity", if code == 0x80 || code == 0x81 { "0" } else { "2000398934016" })
+        n.kids[slots].kids.push(move s)
+    }
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n${n.render()}"
+}
+
+/// A settings document arrives. True if it's one the Drobo takes.
+priv fn Practice.take_config(mut p: Practice, body: [u8]) -> bool {
+    let doc = Node.parse(body) catch { _ => return false }
+    let .Some(top) = doc.index("DRINASConfig") else { return false }
+    for s in doc.kids[top].kids {
+        if s.name == "DRINasNetworkConfig" { p.network = s.clone() }
+        else if s.name == "DRINasAdminConfig" { p.admin = s.clone() }
+        else if s.name == "DRINasDroboAppsConfig" { p.apps = s.clone() }
+        else if s.name == "DRIShareConfig" { p.take_shares(s) }
+        else { return false }
+    }
+    true
+}
+
+/// Shares and users that are missing without the confirmation stay.
+priv fn Practice.take_shares(mut p: Practice, wanted: Node) {
+    let next = wanted.clone()
+    let share_ok = wanted.value("ShareDeleteConfirm") == "Y"
+    let user_ok = wanted.value("UserDeleteConfirm") == "Y"
+    let shares = next.at("Shares")
+    for old in p.shares.kids[p.shares.at("Shares")].kids {
+        let gone = true
+        for s in next.kids[shares].kids {
+            if s.value("ShareName") == old.value("ShareName") || s.value("OldShareName") == old.value("ShareName") { gone = false }
+        }
+        if gone && !share_ok { next.kids[shares].kids.push(old.clone()) }
+    }
+    for i in 0..next.kids[shares].kids.len() { next.kids[shares].kids[i].remove("OldShareName") }
+    let users = next.at("UserList")
+    for old in p.shares.kids[p.shares.at("UserList")].kids {
+        let gone = true
+        for u in next.kids[users].kids {
+            if u.value("Username") == old.value("Username") { gone = false }
+        }
+        if gone && !user_ok { next.kids[users].kids.push(old.clone()) }
+    }
+    next.remove("ShareDeleteConfirm")
+    next.remove("UserDeleteConfirm")
+    p.shares = move next
+}
+
+/// What to send back, or nothing for a command the FS doesn't know.
+priv fn Practice.answer(mut p: Practice, c: u8, extra: [u8]) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    p.heard.push(c)
+    if c == Command.GetNetwork.byte() { out = nul_ended(config_document([p.network.clone()])) }
+    else if c == Command.GetShares.byte() { out = nul_ended(config_document([p.shares.clone()])) }
+    else if c == Command.GetAdmin.byte() { out = nul_ended(config_document([p.admin.clone()])) }
+    else if c == Command.GetApps.byte() { out = nul_ended(config_document([p.apps.clone()])) }
+    else if c == Command.SetConfig.byte() { out.push_byte(if p.take_config(extra) { 1 } else { 0 }) }
+    else if c == Command.GetDeviceConfig.byte() { out = p.policy.bytes() }
+    else if c == Command.SetDeviceConfig.byte() { p.policy = DiskPolicy.parse(extra) ?? p.policy }
+    else if c == Command.GetBrightness.byte() { out.push_u16_be(p.brightness.to_u16()) }
+    else if c == Command.SetBrightness.byte() { p.brightness = be(extra, 0, 2) }
+    else if c == Command.Diagnostics.byte() { out.push_str("practice diagnostics") }
+    else if c != Command.BlinkLights.byte() && c != Command.Standby.byte() && c != Command.ShutDown.byte() && c != Command.Restart.byte() && c != Command.Refresh.byte() { return .None }
+    .Some(out)
+}
+
+const NONCE: [u8; 7] = [9, 8, 7, 6, 5, 4, 3]
+
+/// Checks the credentials in a sign-in message. 0 means welcome and 1 means no.
+priv fn Practice.check_sign_in(mut p: Practice, body: [u8]) -> u32 {
+    if body.len() < 6 { return 255 }
+    let coded = lossy(body[5..body.len() - 1])
+    let .Some(text) = reveal(coded, sign_in_key(p.serial, NONCE)) else { return 255 }
+    let n = Node.parse(std.bytes.of_str(text)) ?? Node { name: "" }
+    let who = n.deep("DRINasDroboLoginLogout") ?? Node { name: "" }
+    p.signed_in = who.value("UserName") == p.sign_in_name && who.value("Password") == p.sign_in_password
+    if p.signed_in { 0 } else { 1 }
+}
+
+priv fn drop_fd(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move fd {
+        .Some(f) => std.sys.Net.close_quiet(move f)
+        .None => {}
+    }
+}
+
+/// Answers until `stop` is set: one client that gives commands at a time, and up to `MAX_LISTENERS` that
+/// only listen to the status, like the real one.
+pub fn run_practice(status: std.os.Fd, commands: std.os.Fd, drobo: Mutex<Practice>, stop: Atomic<bool>) needs { std.sys.Net, std.sys.Poll } {
+    let feeds = Vec.new_linear<std.os.Fd>()
+    let client: Option<std.os.Fd> = .None
+    while !stop.load(.Acquire) {
+        if ready_now(status, 0) {
+            match try std.sys.Net.accept(status) {
+                .Ok(fd) => {
+                    push_status(fd, drobo)
+                    if feeds.len() >= MAX_LISTENERS { drop_fd((try feeds.remove(0)).ok()) }
+                    feeds.push_linear(move fd)
+                }
+                .Err(_) => {}
+            }
+        }
+        let keep = true
+        let push = false
+        if client is .Some(fd) {
+            if ready_now(fd, 10_000_000) {
+                match try serve_one(fd, drobo, feeds.len() > 0) {
+                    .Ok(refresh) => push = refresh
+                    .Err(_) => keep = false
+                }
+            }
+        } else if ready_now(commands, 10_000_000) {
+            match try std.sys.Net.accept(commands) {
+                .Ok(fd) => drop_fd(std.mem.replace(mut client, .Some(move fd)))
+                .Err(_) => {}
+            }
+        }
+        if !keep { drop_fd(std.mem.replace(mut client, .None)) }
+        if push {
+            for i in 0..feeds.len() { push_status(feeds.items[i], drobo) }
+        }
+    }
+    drop_fd(move client)
+    feeds.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+}
+
+const MAX_LISTENERS: u64 = 4
+
+priv fn ready_now(fd: std.os.Fd, wait_ns: u64) -> bool needs { std.sys.Poll } { readable(fd, wait_ns) ?? false }
+
+priv fn push_status(fd: std.os.Fd, drobo: Mutex<Practice>) needs { std.sys.Net } {
+    let body = nul_ended(Mutex.with(drobo, { mut p => p.status_xml() }))
+    let out = std.bytes.Bytes.new()
+    out.push_str("DRINASD\0")
+    out.push_bytes([1, 1, 0, 0])
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body)
+    let _ = try std.sys.Net.send(fd, out)
+}
+
+/// Reads and answers one message. True if the client asked for a fresh status. Fails when the
+/// conversation is over.
+priv fn serve_one(fd: std.os.Fd, drobo: Mutex<Practice>, listening: bool) -> bool needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let (h, body) = read_message(fd, MAX_REPLY, REPLY_WAIT, { => true })?
+    let b = body.view_of()
+    let out = std.bytes.Bytes.new()
+    if h.kind == 0x08 { return false }
+    if h.kind == TYPE_LOGIN {
+        Mutex.with(drobo, { mut p => p.sessions += 1 })
+        let ours = Mutex.with(drobo, { mut p => p.serial.clone() })
+        let right = body.len() == 220 && lossy(b[20..20 + ours.len()]) == ours
+        put_header(mut out, TYPE_LOGIN_REPLY, if right { 0 } else { 1 }, 0)
+        send_all(fd, out)?
+        return false
+    }
+    if h.kind == TYPE_CREDENTIALS {
+        let result = Mutex.with(drobo, { mut p => p.check_sign_in(b) })
+        put_header(mut out, TYPE_CREDENTIALS, 0, 4)
+        out.push_u32_be(result)
+        send_all(fd, out)?
+        return false
+    }
+    if h.kind == TYPE_BOX {
+        if b[0] == BOX_CHALLENGE {
+            put_header(mut out, TYPE_BOX, 8, 130)
+            out.push_byte(1)
+            out.push_byte(1)
+            out.push_bytes(NONCE)
+            for _ in 9..130u64 { out.push_byte(0) }
+        } else {
+            let now = be(b, 1, 4)
+            Mutex.with(drobo, { mut p => p.unix_time = now })
+            put_header(mut out, TYPE_BOX, 0, 0)
+        }
+        send_all(fd, out)?
+        return false
+    }
+    let c = b[0]
+    let refused = !listening || Mutex.with(drobo, { mut p => p.refuse.contains(c) || lossy(b[1..1 + p.serial.len()]) != p.serial })
+    let reply = if refused { Option<std.bytes.Bytes>.None } else { Mutex.with(drobo, { mut p => p.answer(c, b[201..b.len()]) }) }
+    if Mutex.with(drobo, { mut p => p.hang_up.contains(c) }) { fail DroboError { kind: .Unreachable, why: "Hung up." } }
+    match reply {
+        .Some(r) => {
+            put_header(mut out, TYPE_DEVICE + 0x80, 0, r.len())
+            out.push_bytes(r)
+        }
+        .None => put_header(mut out, TYPE_DEVICE + 0x80, 1, 0)
+    }
+    send_all(fd, out)?
+    if Mutex.with(drobo, { mut p => p.leave_after.contains(c) }) { fail DroboError { kind: .Unreachable, why: "Left." } }
+    c == Command.Refresh.byte()
+}

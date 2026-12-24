@@ -1,0 +1,25 @@
+/// The web server's pages.
+namespace drobo_exporter
+
+const METRICS: u32 = 1
+const HEALTH: u32 = 2
+const HOME: u32 = 3
+
+/// `patience` is how many seconds the monitor may go without a look before it counts as stuck.
+layer Pages(board: std.sync.Shared<Mutex<Board>>, patience: u64): http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/metrics", METRICS)?
+        b.add(.Get, "/healthz", HEALTH)?
+        b.add(.Get, "/", HOME)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let id = req.route_id()
+        if id == METRICS { return http.Response.text(200, std.sync.Shared.with_mutex(board, { mut b => b.render() })).with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8") }
+        if id == HOME { return http.Response.text(200, "Drobo exporter\n\n/metrics  for Prometheus\n/healthz  whether this program works, whatever the state of the Drobo\n") }
+        // Restarting this program can't fix a Drobo, so this isn't about the Drobo's own health.
+        let looked = std.sync.Shared.with_mutex(board, { mut b => b.looked_ns })
+        if std.sys.Clock.now() - looked > patience * 1_000_000_000 { http.Response.text(503, "The monitor is stuck.\n") } else { http.Response.text(200, "ok\n") }
+    }
+}

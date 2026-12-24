@@ -1,0 +1,53 @@
+/// A password field. It shows a dot for every character and keeps the password itself out of the window.
+namespace drobo_admin
+
+const DOT: str = "•"
+
+pub struct Masked {
+    /// What the field shows: only dots, between edits.
+    pub field: ui.TextField = ui.TextField {}
+    pub text: str = ""
+}
+
+pub fn Masked.clear(mut m: Masked) {
+    m.text = ""
+    m.field.set("")
+}
+
+/// Applies an edit made to the dots to the password behind them.
+pub fn Masked.edit(mut m: Masked, change: ui.FieldChange) {
+    let before = chars(m.text)
+    let _ = m.field.apply_change(change)
+    if m.field.value == dots(before.len()) { return }
+    let shown = chars(m.field.value)
+    let caret = std.num.min(chars(m.field.value[0..m.field.selection.end()]).len(), shown.len())
+    // What follows the caret wasn't touched. Before it are the dots that weren't, then what was typed.
+    let tail = std.num.min(shown.len() - caret, before.len())
+    let head: u64 = 0
+    while head < caret && head + tail < before.len() && shown[head] == DOT { head += 1 }
+    let next = ""
+    for i in 0..head { next.push(before[i]) }
+    for i in head..caret { next.push(shown[i]) }
+    for i in before.len() - tail..before.len() { next.push(before[i]) }
+    m.text = move next
+    m.field.set(dots(shown.len()))
+    m.field.select(caret * DOT.len(), caret * DOT.len())
+}
+
+priv fn dots(n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push(DOT) }
+    s
+}
+
+priv fn chars(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let end = at + 1
+        while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+        out.push(s[at..end].clone())
+        at = end
+    }
+    out
+}

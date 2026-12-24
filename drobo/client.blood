@@ -1,0 +1,291 @@
+/// A conversation with one Drobo: the status feed it pushes on one port and the commands it takes on
+/// another. Nothing here retries a command that changes something.
+namespace drobo
+
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// No connection, or none any more. Nothing was changed.
+    Unreachable
+    /// The Drobo answered no.
+    Refused
+    /// The Drobo's answer doesn't make sense.
+    Garbled
+    /// A change was sent and the connection ended before an answer, so it may or may not have happened.
+    Unknown
+}
+
+@derive(Eq)
+pub struct DroboError {
+    pub kind: Trouble
+    pub why: str
+}
+
+/// Where a Drobo is. The ports only differ from the usual ones for the practice Drobo.
+@derive(Copy, Eq)
+pub struct Address {
+    pub ip: std.sys.Ipv4Addr
+    pub status_port: u16 = STATUS_PORT
+    pub command_port: u16 = COMMAND_PORT
+}
+
+pub struct Credentials {
+    pub username: str = ""
+    pub password: str = ""
+}
+
+pub linear struct Link {
+    pub address: Address
+    /// The Drobo refuses commands from an address that isn't also listening to its status.
+    priv feed: std.os.Fd
+    priv commands: std.os.Fd
+    pub status: Status
+}
+
+const CONNECT_SECONDS: i64 = 10
+/// How long the original waits for an answer.
+const REPLY_WAIT: u64 = 30_000_000_000
+const REFRESH_WAIT: u64 = 3_000_000_000
+/// How long a sign that the user has given up can go unnoticed.
+const POLL_SLICE: u64 = 250_000_000
+const RECV_CHUNK: u64 = 65536
+
+fn dial(ip: std.sys.Ipv4Addr, port: u16) -> std.os.Fd needs { std.sys.Net } fails { DroboError } {
+    let wait: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: CONNECT_SECONDS, nsec: 0 })
+    std.sys.Net.connect(std.sys.SocketAddr.v4(ip, port), wait) catch {
+        e => fail DroboError { kind: .Unreachable, why: if e.kind is .TimedOut { "Nothing answered at ${ip.text()}. Check that the Drobo is on and on the same network." } else { "${ip.text()} isn't accepting connections on port $port. If the Drobo has just been switched on, give it a few minutes." } }
+    }
+}
+
+/// Connects, reads the status the Drobo sends first, and opens a command session.
+pub fn Link.open(address: Address, who: Credentials) -> Link needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let feed = dial(address.ip, address.status_port)?
+    errdefer std.sys.Net.close_quiet(move feed)
+    let status = next_status(feed, REPLY_WAIT)?
+    let commands = dial(address.ip, address.command_port)?
+    errdefer std.sys.Net.close_quiet(move commands)
+    log_in(commands, status.serial)?
+    if who.username.len() > 0 { sign_in(commands, status.serial, who)? }
+    Link { address, feed: move feed, commands: move commands, status: move status }
+}
+
+pub fn Link.close(move link: Link) needs { std.sys.Net } {
+    let Link { address: _, feed, commands, status: _ } = move link
+    std.sys.Net.close_quiet(move commands)
+    std.sys.Net.close_quiet(move feed)
+}
+
+/// Waits until `fd` has something to read or the other end has gone.
+priv fn readable(fd: std.os.Fd, wait_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut p, mut events, .Some(wait_ns))? > 0
+}
+
+/// Reads exactly `n` more bytes. `patience` is how long to wait without anything arriving.
+priv fn read_exact(fd: std.os.Fd, mut into: std.bytes.Bytes, n: u64, patience: u64, keep_going: () -> bool) needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let left = n
+    let quiet: u64 = 0
+    while left > 0 {
+        let ready = readable(fd, POLL_SLICE) catch { e => fail connection_lost(e) }
+        if !ready {
+            quiet += POLL_SLICE
+            if quiet >= patience { fail DroboError { kind: .Unreachable, why: "The Drobo stopped answering." } }
+            if !keep_going() { fail DroboError { kind: .Unreachable, why: "Stopped." } }
+            continue
+        }
+        let got = std.sys.Net.recv_upto(fd, mut into, std.num.min(left, RECV_CHUNK)) catch { e => fail connection_lost(e) }
+        if got == 0 { fail DroboError { kind: .Unreachable, why: "The Drobo closed the connection." } }
+        left -= got
+        quiet = 0
+    }
+}
+
+priv fn connection_lost(e: std.sys.IoError) -> DroboError { DroboError { kind: .Unreachable, why: "The connection to the Drobo broke (${e.kind})." } }
+
+/// One header and the payload after it.
+priv fn read_message(fd: std.os.Fd, most: u64, patience: u64, keep_going: () -> bool) -> (Header, std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let raw = std.bytes.Bytes.new()
+    read_exact(fd, mut raw, HEADER_LEN, patience, keep_going)?
+    let .Some(h) = read_header(raw) else { fail DroboError { kind: .Garbled, why: "Whatever is at this address doesn't talk like a Drobo." } }
+    if h.len > most { fail DroboError { kind: .Garbled, why: "The Drobo announced an answer of ${h.len} bytes, which is too long to be real." } }
+    let body = std.bytes.Bytes.new()
+    read_exact(fd, mut body, h.len, patience, keep_going)?
+    (h, move body)
+}
+
+pub fn next_status(feed: std.os.Fd, patience: u64) -> Status needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let (_, body) = read_message(feed, MAX_REPLY, patience, { => true })?
+    let s = Status.parse(body) catch { e => fail DroboError { kind: .Garbled, why: e.why } }
+    if s.serial.len() == 0 { fail DroboError { kind: .Garbled, why: "The Drobo didn't say what its serial number is." } }
+    s
+}
+
+priv fn send_all(fd: std.os.Fd, frame: std.bytes.Bytes) needs { std.sys.Net } fails { DroboError } {
+    std.sys.Net.send(fd, frame) catch { e => fail connection_lost(e) }
+}
+
+priv fn log_in(fd: std.os.Fd, serial: str) needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    send_all(fd, login_frame(serial))?
+    let (h, _) = read_message(fd, MAX_REPLY, REPLY_WAIT, { => true })?
+    if h.kind != TYPE_LOGIN_REPLY { fail DroboError { kind: .Garbled, why: "The Drobo didn't answer the login." } }
+    if h.status != 0 { fail DroboError { kind: .Refused, why: "The Drobo refused a session (code ${h.status}). Another computer may be managing it." } }
+}
+
+/// Signs in as the administrator, for a Drobo that asks for it.
+priv fn sign_in(fd: std.os.Fd, serial: str, who: Credentials) needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    send_all(fd, box_frame(BOX_CHALLENGE, []))?
+    let (h, challenge) = read_message(fd, 0x2000, REPLY_WAIT, { => true })?
+    if h.status != 8 || challenge.len() < 9 { fail DroboError { kind: .Refused, why: "This Drobo doesn't offer signing in. Connect without a name and password." } }
+    let c = challenge.view_of()
+    if c[0] > 1 || c[1] > 1 { fail DroboError { kind: .Garbled, why: "The Drobo wants a kind of sign-in this app doesn't know." } }
+    // Kind 0 would put the password on the network as plain text. Drobo Dashboard does that when asked;
+    // this app doesn't.
+    if c[1] == 0 { fail DroboError { kind: .Refused, why: "The Drobo asked for the password unencrypted, so it wasn't sent." } }
+    let out = std.bytes.Bytes.new()
+    let coded = conceal(sign_in_document(who), sign_in_key(serial, c[2..9]))
+    put_header(mut out, TYPE_CREDENTIALS, 1, 1 + 4 + coded.len() + 1)
+    out.push_byte(0)
+    out.push_u32_be((coded.len() + 1).to_u32())
+    out.push_str(coded)
+    out.push_byte(0)
+    send_all(fd, out)?
+    let (done, answer) = read_message(fd, MAX_REPLY, REPLY_WAIT, { => true })?
+    if done.status != 0 || answer.len() < 4 { fail DroboError { kind: .Refused, why: "The Drobo refused the sign-in." } }
+    match be(answer, 0, 4) {
+        0 => {}
+        1 | 2 | 3 | 5 => fail DroboError { kind: .Refused, why: "The administrator name or password is wrong." }
+        n => fail DroboError { kind: .Refused, why: "The Drobo refused the sign-in (code $n)." }
+    }
+}
+
+pub fn sign_in_document(who: Credentials) -> str {
+    let n = Node { name: "DRINasDroboLoginLogout" }
+    n.set("UserName", who.username)
+    n.set("Password", who.password)
+    n.render()
+}
+
+/// Sends a question and returns the answer's payload.
+priv fn ask(link: Link, frame: std.bytes.Bytes, most: u64, keep_going: () -> bool) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    send_all(link.commands, frame)?
+    let (h, body) = read_message(link.commands, most, REPLY_WAIT, keep_going)?
+    if h.status != 0 { fail DroboError { kind: .Refused, why: "The Drobo refused (code ${h.status})." } }
+    body
+}
+
+/// Like `ask`, for commands that change something: once the command has gone out, a lost connection means
+/// nobody knows whether it was carried out.
+priv fn tell(link: Link, frame: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    ask(link, frame, MAX_REPLY, { => true }) catch {
+        e => fail if e.kind is .Refused { e } else { DroboError { kind: .Unknown, why: "${e.why} The change had already been sent, so it may or may not have been saved. Connect again to see." } }
+    }
+}
+
+/// Whether the Drobo has kept its side of the session open. It only speaks when asked, so anything to read
+/// between questions is the end.
+pub fn Link.alive(link: Link) -> bool needs { std.sys.Poll } { !(readable(link.commands, 0) ?? true) }
+
+/// Starts the session over. The Drobo ends one now and then, and so does a Mac that goes to sleep.
+pub fn Link.reopen(mut link: Link, who: Credentials) needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let fresh = Link.open(link.address, who)?
+    let old = std.mem.replace(mut link, move fresh)
+    old.close()
+}
+
+/// Keeps the session open. The Drobo doesn't answer this one.
+pub fn Link.heartbeat(link: Link) needs { std.sys.Net } fails { DroboError } {
+    let out = std.bytes.Bytes.new()
+    put_header(mut out, 0x08, 0, 0)
+    send_all(link.commands, out)?
+}
+
+/// The Drobo's status, from the status port alone. Nothing is sent, so this can't change or disturb
+/// anything, and it works next to an open session.
+pub fn look(address: Address) -> Status needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let feed = dial(address.ip, address.status_port)?
+    defer std.sys.Net.close_quiet(move feed)
+    next_status(feed, REPLY_WAIT)?
+}
+
+/// Asks for a new status and waits for it. The Drobo may have pushed older ones in the meantime; the last
+/// one to arrive counts.
+pub fn Link.refresh(mut link: Link) needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let _ = ask(link, command_frame(link.status.serial, .Refresh, []), MAX_REPLY, { => true })?
+    let wait = REFRESH_WAIT
+    loop {
+        let ready = readable(link.feed, wait) catch { e => fail connection_lost(e) }
+        if !ready { break }
+        let next = try next_status(link.feed, REPLY_WAIT)
+        match move next {
+            .Ok(s) => link.status = move s
+            .Err(e) => {
+                if !(e.kind is .Unreachable) { fail e }
+                // The feed ended. Its replacement starts with a fresh status.
+                let feed = dial(link.address.ip, link.address.status_port)?
+                std.sys.Net.close_quiet(std.mem.replace(mut link.feed, move feed))
+                link.status = next_status(link.feed, REPLY_WAIT)?
+                break
+            }
+        }
+        wait = 0
+    }
+}
+
+pub fn Link.section(link: Link, s: Section) -> Node needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let body = ask(link, command_frame(link.status.serial, s.read_command(), []), MAX_REPLY, { => true })?
+    s.parse(body) catch { e => fail DroboError { kind: .Garbled, why: e.why } }
+}
+
+/// Replaces whole sections. The caller has read them first and changed only what it means to.
+pub fn Link.put_sections(link: Link, sections: [Node]) needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let body = tell(link, command_frame(link.status.serial, .SetConfig, nul_ended(config_document(sections))))?
+    if body.len() == 0 || body.view_of()[0] != 1 { fail DroboError { kind: .Refused, why: "The Drobo didn't accept the new settings." } }
+}
+
+pub fn Link.policy(link: Link) -> DiskPolicy needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let body = ask(link, command_frame(link.status.serial, .GetDeviceConfig, []), MAX_REPLY, { => true })?
+    DiskPolicy.parse(body) ?? fail DroboError { kind: .Garbled, why: "The Drobo's disk settings aren't in the form this app knows." }
+}
+
+pub fn Link.set_policy(link: Link, p: DiskPolicy) needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let _ = tell(link, command_frame(link.status.serial, .SetDeviceConfig, p.bytes()))?
+}
+
+/// The Drobo's own value for how bright its lights are.
+pub fn Link.brightness(link: Link) -> u64 needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let body = ask(link, command_frame(link.status.serial, .GetBrightness, []), MAX_REPLY, { => true })?
+    if body.len() < 2 { fail DroboError { kind: .Garbled, why: "The Drobo didn't say how bright its lights are." } }
+    be(body, 0, 2)
+}
+
+pub fn Link.set_brightness(link: Link, raw: u64) needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    let v = std.bytes.Bytes.new()
+    v.push_u16_be(raw.to_u16())
+    let _ = tell(link, command_frame(link.status.serial, .SetBrightness, v))?
+}
+
+/// A command with nothing to say beyond its name: blink, stand by, restart, shut down. Not erase.
+pub fn Link.command(link: Link, c: Command) needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    if c is .EraseEverything { fail DroboError { kind: .Refused, why: "Erasing isn't an ordinary command." } }
+    let _ = tell(link, command_frame(link.status.serial, c, []))?
+}
+
+/// Destroys every file on the Drobo. `name` is what the owner typed, and has to be this Drobo's name.
+/// Nothing tests this, on purpose: no test or practice Drobo should ever send it.
+pub fn Link.erase_everything(link: Link, name: str) needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    if link.status.name.len() == 0 || name != link.status.name { fail DroboError { kind: .Refused, why: "That isn't this Drobo's name, so nothing was erased." } }
+    let _ = tell(link, command_frame(link.status.serial, .EraseEverything, []))?
+}
+
+pub fn Link.set_time(link: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DroboError } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) catch { _ => fail DroboError { kind: .Garbled, why: "This Mac doesn't know its time zone." } }
+    let _ = tell(link, box_frame(BOX_SET_TIME, time_payload((now.ns / 1_000_000_000).to_u64(), offset / 60)))?
+}
+
+/// The Drobo's logs, encrypted by the Drobo. `keep_going` is asked now and then whether to go on.
+pub fn Link.diagnostics(link: Link, keep_going: () -> bool) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    ask(link, command_frame(link.status.serial, .Diagnostics, []), MAX_DIAGNOSTICS, keep_going)?
+}

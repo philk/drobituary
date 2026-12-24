@@ -1,0 +1,596 @@
+/// What the window knows and what happens when something is clicked, typed or heard from the Drobo.
+namespace drobo_admin
+
+@derive(Copy, Eq, Show)
+pub enum Page { Overview, General, Network, Admin, Shares, Notifications, Tools }
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Offline, Connecting, Online }
+
+/// The fields that hold ordinary text.
+@derive(Copy, Eq, Show)
+pub enum Field {
+    Address, SignInName
+    NetName, Workgroup, Ip, Subnet, Gateway, Dns1, Dns2, Mtu
+    AdminName
+    ShareName, ShareLimit, UserName
+    Webhook
+    ConfirmWord
+}
+
+/// The fields that hold passwords.
+@derive(Copy, Eq, Show)
+pub enum Secret { SignIn, Admin, AdminAgain, User }
+
+@derive(Copy, Eq, Show)
+pub enum Flip { Dual, SpinDown, Manual, CustomMtu, AppsEnabled, TimeMachine, SignInShown, EraseShown }
+
+/// Something that needs a second thought.
+@derive(Eq)
+pub enum Question {
+    Restart
+    ShutDown
+    Standby
+    Erase
+    SaveNetwork
+    SaveDisks
+    /// Saving will erase these shares and what's in them.
+    SaveShares { doomed: Vec<str> }
+}
+
+pub enum Msg {
+    Type { field: Field, text: str }
+    Hide { field: Secret, change: ui.FieldChange }
+    Connect
+    Find
+    PickFound { at: u64 }
+    Disconnect
+    Go { page: Page }
+    Toggle { flip: Flip }
+    Brightness { step: u64 }
+    Save
+    Revert
+    Reload
+    Ask { question: Question }
+    Yes
+    No
+    PickShare { at: u64 }
+    AddShare
+    RemoveShare
+    Allow { user: str, access: drobo.Access }
+    EditUser { at: Option<u64> }
+    KeepUser
+    DropUser
+    RemoveUser { at: u64 }
+    Do { job: Errand }
+    Dismiss
+    /// The window opened or closed.
+    Shown
+    Hidden
+    CheckNow
+}
+
+@derive(Copy, Eq, Show)
+pub enum Errand { Refresh, Blink, SetTime, TestHook, Diagnostics }
+
+pub struct Notice {
+    pub tone: drobo.Tone
+    pub text: str
+}
+
+/// A user being added or changed, until it's kept.
+pub struct UserDraft {
+    pub at: Option<u64>
+    pub name: str = ""
+    pub password: Masked = Masked {}
+    pub problem: str = ""
+}
+
+pub struct State {
+    pub phase: Phase = .Offline
+    pub page: Page = .Overview
+    /// What the Drobo or the network is being asked to do right now, or "".
+    pub busy: str = ""
+    pub notice: Option<Notice> = .None
+    pub status_port: u16 = drobo.STATUS_PORT
+    pub command_port: u16 = drobo.COMMAND_PORT
+    pub downloads: str = ""
+
+    pub address: str = ""
+    pub sign_in_shown: bool = false
+    pub sign_in_name: str = ""
+    pub sign_in_password: Masked = Masked {}
+    pub found: Vec<drobo.Found> = []
+    pub searched: bool = false
+
+    /// The settings as they were last read, and the forms made from them.
+    pub have: drobo.Settings = drobo.Settings {}
+    pub network: drobo.NetworkForm = drobo.NetworkForm {}
+    pub admin: drobo.AdminForm = drobo.AdminForm {}
+    pub admin_password: Masked = Masked {}
+    pub admin_again: Masked = Masked {}
+    pub shares: drobo.SharesForm = drobo.SharesForm {}
+    pub share: u64 = 0
+    pub user: Option<UserDraft> = .None
+    pub policy: drobo.DiskPolicy = drobo.DiskPolicy { features: 0, spin_down_minutes: 0 }
+    pub brightness: u64 = drobo.MAX_BRIGHTNESS
+
+    /// Whether the window is open.
+    pub shown: bool = false
+    /// Where to connect to, and the Drobo that's being watched.
+    pub target: Option<drobo.Address> = .None
+    pub home: Option<drobo.Address> = .None
+    pub watch: drobo.Watch = drobo.Watch.new()
+    /// The webhook that's in use, and what's in its field.
+    pub hook: str = ""
+    pub hook_typed: str = ""
+    /// What became of the last alert, or "".
+    pub last_alert: str = ""
+    pub last_alert_failed: bool = false
+    pub erase_shown: bool = false
+
+    pub question: Option<Question> = .None
+    pub word: str = ""
+    /// The page whose settings are being saved.
+    pub saving: Option<Page> = .None
+}
+
+priv fn empty_node() -> drobo.Node { drobo.Node { name: "" } }
+
+pub fn State.admin_form(s: State) -> drobo.AdminForm { drobo.AdminForm { password: s.admin_password.text.clone(), again: s.admin_again.text.clone(), ..s.admin.clone() } }
+
+/// Whether the page has changes that aren't on the Drobo.
+pub fn State.changed(s: State, page: Page) -> bool {
+    match page {
+        .General => (s.have.policy is .Some(p) && p != s.policy) || (s.have.brightness is .Some(b) && drobo.brightness_step(b) != s.brightness)
+        .Network => s.have.network is .Some(n) && drobo.NetworkForm.read(n) != s.network
+        .Admin => (s.have.admin is .Some(a) && s.have.apps is .Some(p) && drobo.AdminForm.read(a, p) != s.admin) || s.admin_password.text.len() > 0 || s.admin_again.text.len() > 0
+        .Shares => s.have.shares is .Some(n) && drobo.SharesForm.read(n) != s.shares
+        .Notifications => s.hook_typed.trim() != s.hook
+        _ => false
+    }
+}
+
+/// What's wrong with the page's changes, if anything.
+pub fn State.problem(s: State, page: Page) -> Option<str> {
+    match page {
+        .General => if s.policy.dual_redundancy() && !(s.have.policy ?? s.policy).dual_redundancy() && s.have.status.drives() < 3 { .Some("Protection against two drive failures needs at least 3 working drives.") } else { .None }
+        .Network => s.network.problem()
+        .Admin => s.admin_form().problem(s.shares.users)
+        .Shares => s.shares.problem(s.admin_name(), s.have.status.free)
+        .Notifications => drobo.hook_problem(s.hook_typed.trim())
+        _ => .None
+    }
+}
+
+pub fn State.admin_name(s: State) -> str { if s.have.admin is .Some(a) { a.value("UserName") } else { "" } }
+
+/// Whether the page's part of the settings could be read.
+pub fn State.readable(s: State, page: Page) -> bool {
+    match page {
+        .General => s.have.policy is .Some(_) || s.have.brightness is .Some(_)
+        .Network => s.have.network is .Some(_)
+        .Admin => s.have.admin is .Some(_) && s.have.apps is .Some(_)
+        .Shares => s.have.shares is .Some(_)
+        _ => true
+    }
+}
+
+/// Throws the page's changes away.
+priv fn State.revert(mut s: State, page: Page) {
+    match page {
+        .General => {
+            s.policy = s.have.policy ?? drobo.DiskPolicy { features: 0, spin_down_minutes: 0 }
+            s.brightness = drobo.brightness_step(s.have.brightness ?? 0)
+        }
+        .Network => if s.have.network is .Some(n) { s.network = drobo.NetworkForm.read(n) }
+        .Admin => {
+            if s.have.admin is .Some(a) && s.have.apps is .Some(p) { s.admin = drobo.AdminForm.read(a, p) }
+            s.admin_password.clear()
+            s.admin_again.clear()
+        }
+        .Shares => {
+            if s.have.shares is .Some(n) { s.shares = drobo.SharesForm.read(n) }
+            if s.share >= s.shares.shares.len() { s.share = 0 }
+        }
+        .Notifications => s.hook_typed = s.hook.clone()
+        _ => {}
+    }
+}
+
+/// Takes in settings that were just read. A page with unsaved changes keeps them, along with the
+/// settings they were made from, so that saving notices if those have changed; `all` drops them.
+priv fn State.absorb(mut s: State, move next: drobo.Settings, all: bool) {
+    let keep_general = !all && s.changed(.General)
+    let keep_network = !all && s.changed(.Network)
+    let keep_admin = !all && s.changed(.Admin)
+    let keep_shares = !all && s.changed(.Shares)
+    let old = std.mem.replace(mut s.have, move next)
+    if keep_general {
+        s.have.policy = old.policy
+        s.have.brightness = old.brightness
+    } else { s.revert(.General) }
+    if keep_network { s.have.network = old.network.clone() } else { s.revert(.Network) }
+    if keep_admin {
+        s.have.admin = old.admin.clone()
+        s.have.apps = old.apps.clone()
+    } else { s.revert(.Admin) }
+    if keep_shares { s.have.shares = old.shares.clone() } else { s.revert(.Shares) }
+}
+
+/// Handles one message. Jobs go to the worker and orders to the monitor.
+pub fn update(mut s: State, move msg: Msg, jobs: std.sync.Channel<drobo.Job>, orders: std.sync.Channel<drobo.Order>) {
+    match move msg {
+        .Shown => {
+            s.shown = true
+            if s.phase is .Offline && s.busy.len() == 0 && s.address.len() > 0 { connect(mut s, jobs) }
+        }
+        .Hidden => {
+            s.shown = false
+            s.question = .None
+            s.erase_shown = false
+            // Unsaved changes stay until the window is opened again, and the connection with them.
+            let kept = s.user is .Some(_)
+            for p in PAGES { if s.changed(p) { kept = true } }
+            // The worker finishes what it's doing first.
+            if s.phase is .Online && !kept { let _ = jobs.send(.Disconnect) }
+        }
+        .CheckNow => { let _ = orders.send(.Look) }
+        .Type { field, text } => type_into(mut s, field, text)
+        .Hide { field, change } => match field {
+            .SignIn => s.sign_in_password.edit(change)
+            .Admin => s.admin_password.edit(change)
+            .AdminAgain => s.admin_again.edit(change)
+            .User => if s.user is .Some(_) {
+                let d = std.mem.replace(mut s.user, .None) ?? UserDraft { at: .None }
+                d.password.edit(change)
+                s.user = .Some(move d)
+            }
+        }
+        .Connect => connect(mut s, jobs)
+        .Find => {
+            s.notice = .None
+            s.found = []
+            start(mut s, .Find, "Looking for Drobos on your network…", jobs)
+        }
+        .PickFound(at) => {
+            if at < s.found.len() { s.address = s.found[at].ip.clone() }
+            connect(mut s, jobs)
+        }
+        .Disconnect => start(mut s, .Disconnect, "Disconnecting…", jobs)
+        .Go(page) => {
+            s.page = page
+            s.notice = .None
+            s.erase_shown = false
+        }
+        .Toggle(flip) => toggle(mut s, flip)
+        .Brightness(step) => s.brightness = std.num.clamp(step, 1, drobo.MAX_BRIGHTNESS)
+        .Save => if s.page is .Notifications { save_hook(mut s, orders) } else { ask_or_save(mut s, jobs) }
+        .Revert => {
+            s.notice = .None
+            s.revert(s.page)
+        }
+        .Reload => {
+            s.saving = .None
+            s.notice = .None
+            s.revert(s.page)
+            start(mut s, .Reload, "Reading the settings…", jobs)
+        }
+        .Ask(question) => {
+            s.word = ""
+            s.question = .Some(question)
+        }
+        .No => {
+            s.word = ""
+            s.question = .None
+        }
+        .Yes => answer_yes(mut s, jobs)
+        .PickShare(at) => s.share = at
+        .AddShare => {
+            // New shares go on the volume the others are on. An FS has one, called Volume1.
+            let volume = if s.shares.shares.len() > 0 && s.shares.shares[0].volume.len() > 0 { s.shares.shares[0].volume.clone() } else { "Volume1" }
+            let fresh = drobo.ShareForm { volume, max_gb: "0", grants: [drobo.Grant { user: drobo.EVERYONE.clone(), access: .Write }] }
+            if s.admin_name().len() > 0 { fresh.grant(s.admin_name(), .Write) }
+            s.shares.shares.push(move fresh)
+            s.share = s.shares.shares.len() - 1
+        }
+        .RemoveShare => {
+            let _ = try s.shares.shares.remove(s.share)
+            s.share = if s.share > 0 { s.share - 1 } else { 0 }
+        }
+        .Allow { user, access } => if s.share < s.shares.shares.len() { s.shares.shares[s.share].grant(user, access) }
+        .EditUser(at) => {
+            let d = UserDraft { at }
+            if at is .Some(i) && i < s.shares.users.len() { d.name = s.shares.users[i].name.clone() }
+            s.user = .Some(move d)
+        }
+        .KeepUser => keep_user(mut s)
+        .DropUser => s.user = .None
+        .RemoveUser(at) => {
+            if at < s.shares.users.len() { s.shares.remove_user(at) }
+            s.user = .None
+        }
+        .Do(job) => match job {
+            .Refresh => start(mut s, .Refresh, "Checking the status…", jobs)
+            .Blink => start(mut s, .Run { command: .BlinkLights }, "Asking the Drobo to blink…", jobs)
+            .SetTime => start(mut s, .SetTime, "Setting the clock…", jobs)
+            .TestHook => {
+                let url = s.hook_typed.trim().clone()
+                if url.len() == 0 || drobo.hook_problem(url) is .Some(_) { s.notice = .Some(Notice { tone: .Bad, text: drobo.hook_problem(url) ?? "Enter a webhook address first." }) }
+                else if s.busy.len() == 0 {
+                    s.busy = "Sending a test…"
+                    s.notice = .None
+                    let _ = orders.send(.TestHook { url, name: s.have.status.name.clone(), serial: s.have.status.serial.clone() })
+                }
+            }
+            .Diagnostics => start(mut s, .Diagnostics { folder: s.downloads.clone() }, "Downloading diagnostics. This can take a few minutes…", jobs)
+        }
+        .Dismiss => s.notice = .None
+    }
+}
+
+/// Uses the webhook address in the field from now on. `main` puts it on disk.
+priv fn save_hook(mut s: State, orders: std.sync.Channel<drobo.Order>) {
+    if !s.changed(.Notifications) || s.problem(.Notifications) is .Some(_) { return }
+    s.hook = s.hook_typed.trim().clone()
+    s.hook_typed = s.hook.clone()
+    s.last_alert = ""
+    s.last_alert_failed = false
+    s.notice = .Some(Notice { tone: .Good, text: if s.hook.len() > 0 { "Saved. Alerts go to this webhook." } else { "Saved. No alerts are sent." } })
+    follow(s, orders)
+}
+
+/// Has the monitor watch the Drobo and use the webhook this app knows about.
+pub fn follow(s: State, orders: std.sync.Channel<drobo.Order>) { let _ = orders.send(.Follow { plan: drobo.Plan { address: s.home, hook: s.hook.clone() } }) }
+
+/// Takes in what the monitor sees.
+pub fn notice_sight(mut s: State, move sight: drobo.Sight) {
+    match move sight {
+        .Now { watch } => {
+            if s.phase is .Online && watch.misses == 0 && watch.status is .Some(now) && now.serial == s.have.status.serial { s.have.status = now.clone() }
+            s.watch = move watch
+        }
+        .Alert { event } => if s.hook.len() > 0 { s.last_alert = event.text() }
+        .Posted { why } => s.last_alert_failed = why.len() > 0
+        .Tested { why } => {
+            if s.busy.starts_with("Sending") { s.busy = "" }
+            s.notice = .Some(if why.len() == 0 { Notice { tone: .Good, text: "The webhook took the test." } } else { Notice { tone: .Bad, text: why.clone() } })
+        }
+    }
+}
+
+/// Gives the worker something to do. One thing happens at a time.
+priv fn start(mut s: State, move job: drobo.Job, what: str, jobs: std.sync.Channel<drobo.Job>) {
+    if s.busy.len() > 0 { return }
+    s.busy = what.clone()
+    s.notice = .None
+    let _ = jobs.send(move job)
+}
+
+priv fn connect(mut s: State, jobs: std.sync.Channel<drobo.Job>) {
+    let ip = drobo.local_address(s.address) catch {
+        e => {
+            s.notice = .Some(Notice { tone: .Bad, text: e.why.clone() })
+            return
+        }
+    }
+    if s.busy.len() > 0 { return }
+    let who = if s.sign_in_shown { drobo.Credentials { username: s.sign_in_name.clone(), password: s.sign_in_password.text.clone() } } else { drobo.Credentials {} }
+    let address = drobo.Address { ip, status_port: s.status_port, command_port: s.command_port }
+    s.target = .Some(address)
+    start(mut s, .Connect { address, who }, "Connecting to ${ip.text()}…", jobs)
+    s.phase = .Connecting
+}
+
+priv fn type_into(mut s: State, field: Field, text: str) {
+    let t = text.clone()
+    match field {
+        .Address => s.address = t
+        .SignInName => s.sign_in_name = t
+        .NetName => s.network.name = t
+        .Workgroup => s.network.workgroup = t
+        .Ip => s.network.ip = t
+        .Subnet => s.network.subnet = t
+        .Gateway => s.network.gateway = t
+        .Dns1 => s.network.dns1 = t
+        .Dns2 => s.network.dns2 = t
+        .Mtu => s.network.mtu = t
+        .AdminName => s.admin.username = t
+        .ShareName => if s.share < s.shares.shares.len() { s.shares.shares[s.share].name = t }
+        .ShareLimit => if s.share < s.shares.shares.len() { s.shares.shares[s.share].max_gb = t }
+        .UserName => if s.user is .Some(_) {
+            let d = std.mem.replace(mut s.user, .None) ?? UserDraft { at: .None }
+            d.name = t
+            s.user = .Some(move d)
+        }
+        .Webhook => s.hook_typed = t
+        .ConfirmWord => s.word = t
+    }
+}
+
+priv fn toggle(mut s: State, flip: Flip) {
+    match flip {
+        .Dual => s.policy = s.policy.with(!s.policy.dual_redundancy(), s.policy.spins_down())
+        .SpinDown => {
+            // Turning it off and on again brings the Drobo's own delay back.
+            let was = s.have.policy ?? s.policy
+            let next = s.policy.with(s.policy.dual_redundancy(), !s.policy.spins_down())
+            if next.spins_down() && was.spins_down() { next.spin_down_minutes = was.spin_down_minutes }
+            s.policy = next
+        }
+        .Manual => s.network.manual = !s.network.manual
+        .CustomMtu => {
+            s.network.custom_mtu = !s.network.custom_mtu
+            if s.network.custom_mtu && s.network.mtu.len() == 0 { s.network.mtu = drobo.DEFAULT_MTU.clone() }
+        }
+        .AppsEnabled => s.admin.apps = !s.admin.apps
+        .TimeMachine => if s.share < s.shares.shares.len() { s.shares.shares[s.share].time_machine = !s.shares.shares[s.share].time_machine }
+        .SignInShown => s.sign_in_shown = !s.sign_in_shown
+        .EraseShown => s.erase_shown = !s.erase_shown
+    }
+}
+
+priv fn keep_user(mut s: State) {
+    let d = std.mem.replace(mut s.user, .None) ?? UserDraft { at: .None }
+    let trial = s.shares.clone()
+    let name = d.name.trim().clone()
+    if d.at is .Some(i) && i < trial.users.len() {
+        trial.rename_user(i, name)
+        if d.password.text.len() > 0 { trial.users[i].password = d.password.text.clone() }
+    } else { trial.users.push(drobo.UserForm { name, password: d.password.text.clone() }) }
+    // Only the users matter here; a half-finished share shouldn't stop this.
+    if (drobo.SharesForm { users: trial.users.clone() }).problem(s.admin_name(), 0) is .Some(why) {
+        d.problem = why.clone()
+        s.user = .Some(move d)
+        return
+    }
+    s.shares = move trial
+}
+
+/// Asks first if saving the page could cut off, slow down or erase something.
+priv fn ask_or_save(mut s: State, jobs: std.sync.Channel<drobo.Job>) {
+    if s.busy.len() > 0 || !s.changed(s.page) { return }
+    if s.problem(s.page) is .Some(why) {
+        s.notice = .Some(Notice { tone: .Bad, text: why.clone() })
+        return
+    }
+    s.word = ""
+    if s.page is .Network { s.question = .Some(.SaveNetwork) }
+    else if s.page is .General && s.have.policy is .Some(p) && p.dual_redundancy() != s.policy.dual_redundancy() { s.question = .Some(.SaveDisks) }
+    else if s.page is .Shares && s.have.shares is .Some(base) && s.shares.deleted_shares(base).len() > 0 { s.question = .Some(.SaveShares(s.shares.deleted_shares(base))) }
+    else { save_page(mut s, jobs) }
+}
+
+/// What has to be typed before the answer can be yes, or "".
+pub fn Question.word(q: Question, drobo: str) -> str {
+    match q {
+        .Erase => if drobo.len() > 0 { drobo.clone() } else { "erase" }
+        .SaveShares(_) => "erase"
+        _ => ""
+    }
+}
+
+priv fn answer_yes(mut s: State, jobs: std.sync.Channel<drobo.Job>) {
+    let q = std.mem.replace(mut s.question, .None)
+    let .Some(question) = move q else { return }
+    let word = question.word(s.have.status.name)
+    if word.len() > 0 && s.word.trim() != word {
+        s.question = .Some(move question)
+        return
+    }
+    s.word = ""
+    match move question {
+        .Restart => start(mut s, .Run { command: .Restart }, "Restarting the Drobo…", jobs)
+        .ShutDown => start(mut s, .Run { command: .ShutDown }, "Shutting the Drobo down…", jobs)
+        .Standby => start(mut s, .Run { command: .Standby }, "Putting the Drobo in standby…", jobs)
+        .Erase => start(mut s, .EraseEverything { name: word }, "Erasing the Drobo…", jobs)
+        .SaveNetwork | .SaveDisks | .SaveShares(_) => save_page(mut s, jobs)
+    }
+}
+
+priv fn save_page(mut s: State, jobs: std.sync.Channel<drobo.Job>) {
+    if s.busy.len() > 0 { return }
+    let page = s.page
+    let sent = true
+    let what = "Saving…"
+    match page {
+        .General => {
+            let policy = s.have.policy ?? s.policy
+            let disks = policy != s.policy
+            let lights = s.have.brightness is .Some(b) && drobo.brightness_step(b) != s.brightness
+            if disks { start(mut s, .SaveDisks { base: policy, want: s.policy }, what, jobs) }
+            else if lights { start(mut s, .SaveBrightness { step: s.brightness }, what, jobs) }
+            else { sent = false }
+        }
+        .Network => if s.have.network is .Some(base) { start(mut s, .SaveNetwork { base: base.clone(), form: s.network.clone() }, what, jobs) }
+        .Admin => if s.have.admin is .Some(a) && s.have.apps is .Some(p) { start(mut s, .SaveAdmin { admin: a.clone(), apps: p.clone(), form: s.admin_form() }, what, jobs) }
+        .Shares => if s.have.shares is .Some(base) { start(mut s, .SaveShares { base: base.clone(), form: s.shares.clone() }, what, jobs) }
+        _ => sent = false
+    }
+    if sent { s.saving = .Some(page) }
+}
+
+/// Takes in what the worker says.
+pub fn hear(mut s: State, move n: drobo.News, jobs: std.sync.Channel<drobo.Job>, orders: std.sync.Channel<drobo.Order>) {
+    match move n {
+        .Connected(settings) => {
+            s.phase = .Online
+            s.page = .Overview
+            s.busy = ""
+            s.sign_in_password.clear()
+            s.absorb(move settings, true)
+            if s.target != s.home {
+                s.home = s.target
+                follow(s, orders)
+            }
+            // The window was closed while this was going on.
+            if !s.shown { let _ = jobs.send(.Disconnect) }
+        }
+        .Ended(why) => {
+            let ordered = s.busy.len() > 0 && s.phase is .Online && why.starts_with("The Drobo is ")
+            s.phase = .Offline
+            s.busy = ""
+            s.saving = .None
+            s.question = .None
+            s.user = .None
+            if why.len() > 0 { s.notice = .Some(Notice { tone: if ordered { .Good } else { .Bad }, text: why }) }
+        }
+        .Fresh(status) => {
+            s.have.status = move status
+            if s.busy.starts_with("Checking") { s.busy = "" }
+        }
+        .Loaded(settings) => {
+            // The page that was just saved shows what the Drobo has now. So does the page of an explicit reload,
+            // whose changes were dropped when it was asked for.
+            if s.saving is .Some(page) {
+                let lights = s.brightness
+                let more = page is .General && s.have.brightness is .Some(b) && drobo.brightness_step(b) != lights && s.have.policy != settings.policy
+                settle(mut s, page, settings)
+                s.absorb(move settings, false)
+                s.saving = .None
+                // The disk settings went first, and the lights are another command.
+                if more {
+                    s.brightness = lights
+                    s.saving = .Some(.General)
+                    let _ = jobs.send(.SaveBrightness { step: lights })
+                }
+            } else {
+                s.absorb(move settings, false)
+                s.busy = ""
+            }
+        }
+        .Found(list) => {
+            s.found = move list
+            s.searched = true
+            s.busy = ""
+            if s.found.len() == 0 { s.notice = .Some(Notice { tone: .Warning, text: "No Drobo answered. Check that it's on and connected to the same network, then try again or enter its address." }) }
+        }
+        .Done(text) => {
+            if s.saving is .None { s.busy = "" }
+            s.notice = .Some(Notice { tone: .Good, text })
+        }
+        .Failed(text) => {
+            s.busy = ""
+            s.saving = .None
+            s.notice = .Some(Notice { tone: .Bad, text })
+        }
+    }
+}
+
+/// Makes `page` count as unchanged, so that `absorb` replaces it.
+priv fn settle(mut s: State, page: Page, now: drobo.Settings) {
+    match page {
+        .General => {
+            s.have.policy = now.policy
+            s.have.brightness = now.brightness
+        }
+        .Network => s.have.network = now.network.clone()
+        .Admin => {
+            s.have.admin = now.admin.clone()
+            s.have.apps = now.apps.clone()
+        }
+        .Shares => s.have.shares = now.shares.clone()
+        _ => {}
+    }
+    s.revert(page)
+}

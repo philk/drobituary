@@ -1,0 +1,41 @@
+namespace drobo
+
+test "the monitor looks, tells about trouble, and only touches the status port" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move b)
+        // Nothing listens on port 1, so the hook fails, and is tried again at the next look.
+        let plan = Plan { address: .Some(Address { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), status_port: std.sys.Net.local_port(a)?, command_port: std.sys.Net.local_port(b)? }), hook: "http://127.0.0.1:1/", every_seconds: 60 }
+        let start = Practice.new()
+        start.code = 0x8010
+        let drobo = Mutex.new(move start)
+        let stop = Atomic.new(false)
+        let orders = std.sync.Channel.new<Order>(0)
+        let lines = Mutex.new<Vec<str>>([])
+        let _ = orders.send(.Follow { plan })
+        let _ = orders.send(.Look)
+        orders.close()
+        scope {
+            let server = fork { run_practice(a, b, drobo, stop) }
+            run_monitor(orders, { move s => keep(lines, move s) })
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server)
+        }
+        std.sync.Channel.release(move orders)
+        let got = Mutex.into_inner(move lines)
+        assert got == ["alert a_drive_has_failed", "now Tone.Bad", "not posted", "now Tone.Bad", "not posted"]
+        assert Mutex.into_inner(move drobo).heard.len() == 0
+    }
+}
+
+priv fn keep(lines: Mutex<Vec<str>>, move s: Sight) {
+    let l = match move s {
+        .Now { watch } => "now ${std.text.show(watch.tone())}"
+        .Alert { event } => "alert ${event.problem.key}"
+        .Posted { why } => if why.len() > 0 { "not posted" } else { "posted" }
+        .Tested { .. } => "tested"
+    }
+    Mutex.with(lines, { mut v => v.push(l.clone()) })
+}

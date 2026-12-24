@@ -1,0 +1,157 @@
+/// A menu bar item that watches a Drobo FS, and a window for looking after it. `--practice` starts them with
+/// a pretend Drobo inside.
+namespace drobo_admin
+
+const APP_FOLDER: str = "Library/Application Support/Drobo Admin"
+
+@derive(Copy, Eq)
+enum Win { Main }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, Menu } {
+        let args = std.os.args()
+        if args.contains("--practice") { return practise() }
+        if args.len() > 0 {
+            std.sys.Stdio.eprintln("Usage: drobo-admin [--practice]")
+            return 2
+        }
+        let home = std.sys.Env.var("HOME") ?? ""
+        let folder = "$home/$APP_FOLDER"
+        let state = State { downloads: "$home/Downloads", address: kept(folder, "address"), hook: kept(folder, "webhook") }
+        run(move state, folder)
+    }
+}
+
+priv fn kept(folder: str, name: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("$folder/$name") catch { _ => "" }).trim().clone() }
+
+/// Runs the app against a Drobo that exists only in this program.
+priv fn practise() -> u8 needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost, Menu } {
+    let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => return 1 }
+    defer std.sys.Net.close_quiet(move a)
+    let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => return 1 }
+    defer std.sys.Net.close_quiet(move b)
+    let home = std.sys.Env.var("HOME") ?? ""
+    let state = State {
+        address: "127.0.0.1", downloads: "$home/Downloads"
+        status_port: std.sys.Net.local_port(a) catch { _ => return 1 }
+        command_port: std.sys.Net.local_port(b) catch { _ => return 1 }
+    }
+    let drobo_there = Mutex.new(drobo.Practice.new())
+    let stop = Atomic.new(false)
+    let code: u8 = 0
+    scope {
+        let server = fork { drobo.run_practice(a, b, drobo_there, stop) }
+        // No folder here, so that nothing about the practice Drobo is remembered.
+        code = run(move state, "")
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move server)
+    }
+    let _ = Mutex.into_inner(move drobo_there)
+    code
+}
+
+priv fn watch_for(orders: std.sync.Channel<drobo.Order>, sights: std.sync.Channel<drobo.Sight>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    drobo.run_monitor(orders, { move s => pass_on(sights, move s) })
+}
+
+priv fn pass_on(sights: std.sync.Channel<drobo.Sight>, move s: drobo.Sight) { let _ = sights.send(move s) }
+
+/// Runs until Quit is picked.
+priv fn run(move state: State, folder: str) -> u8 needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost, Menu } {
+    let jobs = std.sync.Channel.new<drobo.Job>(0)
+    let news = std.sync.Channel.new<drobo.News>(0)
+    let orders = std.sync.Channel.new<drobo.Order>(0)
+    let sights = std.sync.Channel.new<drobo.Sight>(0)
+    scope {
+        let worker = fork { drobo.run_worker(jobs, news) }
+        let monitor = fork { watch_for(orders, sights) }
+        live(move state, folder, jobs, news, orders, sights)
+        jobs.close()
+        orders.close()
+        std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move monitor)
+    }
+    news.close()
+    sights.close()
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move sights)
+    0
+}
+
+/// The main thread's loop: the menu bar, the window and what the two other threads say.
+priv fn live(move state: State, folder: str, jobs: std.sync.Channel<drobo.Job>, news: std.sync.Channel<drobo.News>, orders: std.sync.Channel<drobo.Order>, sights: std.sync.Channel<drobo.Sight>) needs { std.sys.Host, ui.WindowHost, Menu } {
+    let s = move state
+    s.hook_typed = s.hook.clone()
+    let address = s.address.clone()
+    let hook = s.hook.clone()
+    if (try drobo.local_address(s.address)) is .Ok(ip) {
+        s.home = .Some(drobo.Address { ip, status_port: s.status_port, command_port: s.command_port })
+        follow(s, orders)
+    }
+    Menu.open()
+    defer Menu.close()
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    // The first time there's nothing to watch yet, so the window opens by itself.
+    if s.home is .None { update(mut s, .Shown, jobs, orders) }
+    loop {
+        let heard = false
+        while news.try_recv().ok() is .Some(n) {
+            hear(mut s, n.clone(), jobs, orders)
+            heard = true
+        }
+        while sights.try_recv().ok() is .Some(x) {
+            notice_sight(mut s, x.clone())
+            heard = true
+        }
+        if heard { r.invalidate_all() }
+        Menu.show(tone_number(s.watch.tone()), std.bytes.of_str(std.text.join(menu_lines(s.watch, s.address), "\n")))
+        let quit = false
+        loop {
+            let pick = Menu.pick()
+            if pick == PICK_OPEN {
+                if s.shown { Menu.front() } else { update(mut s, .Shown, jobs, orders) }
+            }
+            else if pick == PICK_CHECK { update(mut s, .CheckNow, jobs, orders) }
+            else if pick == PICK_QUIT { quit = true }
+            else { break }
+        }
+        if quit { break }
+        // Something is on its way while the app is busy. Otherwise the menu bar can wait a little.
+        r.set_idle_wait_ms(if s.busy.len() > 0 { 50 } else { 500 })
+        let on = r.next(mut s, { s, mut sh =>
+            if s.shown {
+                sh.window(.Main, "Drobo Admin", 900.0, 720.0)
+                sh.on_close(.Hidden)
+            }
+        }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut _cmds => update(mut s, move msg, jobs, orders) })
+        if !on { break }
+        Menu.windowed(if r.is_open(.Main) { 1 } else { 0 })
+        if folder.len() > 0 {
+            if s.home is .Some(at) && s.address.trim() != address && at.ip.text() == s.address.trim() {
+                address = s.address.trim().clone()
+                remember(mut s, folder, "address", address)
+            }
+            if s.hook != hook {
+                hook = s.hook.clone()
+                remember(mut s, folder, "webhook", hook)
+            }
+        }
+    }
+}
+
+/// Keeps something for next time, where only the owner can read it. Passwords are never kept.
+priv fn remember(mut s: State, folder: str, name: str, text: str) needs { std.sys.Fs } {
+    if (try write_private(folder, name, text)) is .Err(_) { s.notice = .Some(Notice { tone: .Warning, text: "This works now, but it couldn't be saved for next time." }) }
+}
+
+fn write_private(folder: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let fd = std.sys.Fs.open("$folder/$name", .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0x180)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}

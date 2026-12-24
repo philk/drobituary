@@ -1,0 +1,87 @@
+/// Looks at a Drobo every so often and passes on what it finds. The Mac app and the Linux daemon share it.
+namespace drobo
+
+/// What to watch and whom to tell.
+pub struct Plan {
+    /// Nothing is watched without one.
+    pub address: Option<Address> = .None
+    /// Where to post alerts, or "".
+    pub hook: str = ""
+    pub every_seconds: u64 = 30
+}
+
+pub enum Order {
+    Follow { plan: Plan }
+    /// Look now instead of when it's time.
+    Look
+    TestHook { url: str, name: str, serial: str }
+}
+
+pub enum Sight {
+    /// After every look: how things stand.
+    Now { watch: Watch }
+    Alert { event: Event }
+    /// Whether an alert got through. `why` is empty if it did; if not, it's tried again later.
+    Posted { why: str }
+    /// The same for a test.
+    Tested { why: str }
+}
+
+struct Letter {
+    event: Event
+    tries: u64 = 0
+}
+
+/// At the usual pace this is an hour.
+const MAX_TRIES: u64 = 120
+const NS: u64 = 1_000_000_000
+
+/// Watches until `orders` closes. `say` gets everything there is to know.
+pub fn run_monitor(orders: std.sync.Channel<Order>, say: |move Sight| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let plan = Plan {}
+    let watch = Watch {}
+    // Alerts that still have to go out, oldest first. The network may be what's broken.
+    let waiting: Vec<Letter> = []
+    let due: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if plan.address is .Some(a) && now >= due {
+            for e in watch.see(try look(a)) {
+                say(.Alert(e.clone()))
+                if plan.hook.len() > 0 { waiting.push(Letter { event: e.clone() }) }
+            }
+            say(.Now(watch.clone()))
+            while waiting.len() > 0 {
+                let sent = try post_event(plan.hook, waiting[0].event)
+                let why = if sent is .Err(err) { err.why.clone() } else { "" }
+                waiting[0].tries += 1
+                let over = why.len() == 0 || waiting[0].tries >= MAX_TRIES
+                if over { let _ = try waiting.remove(0) }
+                let failed = why.len() > 0
+                say(.Posted(move why))
+                // The next one would most likely fail too. Both go with the next look.
+                if failed { break }
+            }
+            due = std.sys.Clock.now() + plan.every_seconds * NS
+            continue
+        }
+        let wait = if plan.address is .None { 3600 * NS } else { due - now }
+        let next = orders.recv_timeout(wait)
+        if next is .Err(.Timeout) { continue }
+        let .Ok(order) = move next else { return }
+        match move order {
+            .Follow(next_plan) => {
+                // Another Drobo's problems aren't this one's.
+                if next_plan.address != plan.address { watch = Watch {} }
+                if next_plan.hook != plan.hook { waiting = [] }
+                plan = move next_plan
+                due = 0
+            }
+            .Look => due = 0
+            .TestHook { url, name, serial } => {
+                let sent = try post_event(url, test_event(name, serial))
+                say(.Tested(if sent is .Err(err) { err.why.clone() } else { "" }))
+            }
+        }
+    }
+}

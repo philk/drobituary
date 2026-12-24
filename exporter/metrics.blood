@@ -1,0 +1,81 @@
+/// What Prometheus reads.
+namespace drobo_exporter
+
+/// How things stand, shared by the monitor and the web server.
+pub struct Board {
+    pub watch: drobo.Watch = drobo.Watch.new()
+    /// When the Drobo was last looked at, whether or not it answered, on the clock that never jumps.
+    pub looked_ns: u64 = 0
+    /// When it last answered, in seconds since 1970.
+    pub answered_at: u64 = 0
+    pub posted: u64 = 0
+    pub post_failures: u64 = 0
+}
+
+/// One metric's description, once, before its values.
+priv fn about(mut out: std.bytes.Bytes, name: str, kind: str, help: str) { out.push_str("# HELP $name $help\n# TYPE $name $kind\n") }
+
+priv fn number(mut out: std.bytes.Bytes, name: str, help: str, value: u64) {
+    about(mut out, name, "gauge", help)
+    out.push_str("$name $value\n")
+}
+
+priv fn counter(mut out: std.bytes.Bytes, name: str, help: str, value: u64) {
+    about(mut out, name, "counter", help)
+    out.push_str("$name $value\n")
+}
+
+/// Hundredths of a percent as a fraction.
+priv fn ratio(mut out: std.bytes.Bytes, name: str, help: str, value: u64) {
+    about(mut out, name, "gauge", help)
+    let part = std.text.show(value % 10_000)
+    while part.len() < 4 { part = "0$part" }
+    out.push_str("$name ${value / 10_000}.$part\n")
+}
+
+/// A label's value, quoted.
+fn label(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\"" }
+
+priv fn bit(yes: bool) -> u64 { if yes { 1 } else { 0 } }
+
+/// Everything there is to know, in Prometheus's text format. Once the Drobo has been away for a few looks
+/// its numbers are left out, because old ones would look current.
+pub fn Board.render(b: Board) -> str {
+    let out = std.bytes.Bytes.new()
+    let w = b.watch
+    number(mut out, "drobo_up", "Whether the Drobo answered the last time it was asked.", bit(w.status is .Some(_) && w.misses == 0))
+    number(mut out, "drobo_last_answer_timestamp_seconds", "When the Drobo last answered. 0 if it never has.", b.answered_at)
+    about(mut out, "drobo_problem", "gauge", "1 for everything that is wrong now.")
+    for p in w.problems { out.push_str("drobo_problem{problem=${label(p.key)},severity=${label(if p.tone is .Bad { "critical" } else if p.tone is .Warning { "warning" } else { "info" })},title=${label(p.title)}} 1\n") }
+    if w.status is .Some(s) && w.misses < drobo.MISSES_ALLOWED { render_status(mut out, w, s) }
+    counter(mut out, "drobo_webhook_sent_total", "Alerts the webhook took.", b.posted)
+    counter(mut out, "drobo_webhook_failures_total", "Attempts to send an alert that failed.", b.post_failures)
+    out.to_str() ?? ""
+}
+
+priv fn render_status(mut out: std.bytes.Bytes, w: drobo.Watch, s: drobo.Status) {
+    about(mut out, "drobo_info", "gauge", "Which Drobo this is.")
+    out.push_str("drobo_info{name=${label(s.name)},serial=${label(s.serial)},firmware=${label(s.firmware)}} 1\n")
+    let tone = w.tone()
+    number(mut out, "drobo_healthy", "1 if there is no warning or critical problem.", bit(!(tone is .Warning || tone is .Bad)))
+    number(mut out, "drobo_status_code", "The status bits as the Drobo sends them.", s.code)
+    number(mut out, "drobo_rebuilding", "1 while the Drobo is rearranging or rebuilding data.", bit(s.busy()))
+    number(mut out, "drobo_capacity_bytes", "Space for files, after protection.", s.total)
+    number(mut out, "drobo_used_bytes", "Space taken by files.", s.used)
+    number(mut out, "drobo_free_bytes", "Space left for files.", s.free)
+    ratio(mut out, "drobo_used_warning_ratio", "How full the Drobo can get before it warns.", s.yellow)
+    ratio(mut out, "drobo_used_critical_ratio", "How full the Drobo can get before it calls it critical.", s.red)
+    about(mut out, "drobo_bay_drive_present", "gauge", "1 if the bay has a drive in it.")
+    for bay in s.bays { of_bay(mut out, "drobo_bay_drive_present", bay, bit(bay.has_drive())) }
+    about(mut out, "drobo_bay_capacity_bytes", "gauge", "The size of the bay's drive.")
+    for bay in s.bays { of_bay(mut out, "drobo_bay_capacity_bytes", bay, bay.bytes) }
+    about(mut out, "drobo_bay_healthy", "gauge", "0 if the bay needs attention. An empty bay is fine.")
+    for bay in s.bays {
+        let t = bay.state().tone
+        of_bay(mut out, "drobo_bay_healthy", bay, bit(!(t is .Warning || t is .Bad)))
+    }
+    about(mut out, "drobo_bay_status_code", "gauge", "The bay's state as the Drobo sends it. 3 is a healthy drive.")
+    for bay in s.bays { of_bay(mut out, "drobo_bay_status_code", bay, bay.code) }
+}
+
+priv fn of_bay(mut out: std.bytes.Bytes, name: str, bay: drobo.Bay, value: u64) { out.push_str("$name{bay=\"${bay.number}\"} $value\n") }

@@ -1,0 +1,22 @@
+# systemd unit for the Linux daemon. The README says where the files go.
+[Unit]
+Description=Drobo exporter for Prometheus
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# DROBO_ADDRESS=192.168.1.40, and if you like DROBO_PORT, DROBO_LISTEN and DROBO_EVERY
+EnvironmentFile=/etc/drobo_exporter/env
+# Remove this line and the next if there's no webhook.
+LoadCredential=webhook:/etc/drobo_exporter/webhook
+Environment=DROBO_WEBHOOK_FILE=%d/webhook
+ExecStart=/usr/local/bin/drobo_exporter
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,64 @@
+namespace drobo
+
+priv fn look_of(code: u64, bays: [(u64, u64)]) -> Status {
+    let p = Practice.new()
+    p.code = code
+    for b in bays { p.bays.push(b) }
+    Status.parse(std.bytes.of_str(p.status_xml())) ?? Status {}
+}
+
+priv fn away() -> Result<Status, DroboError> { .Err(DroboError { kind: .Unreachable, why: "No answer." }) }
+
+priv fn told(events: [Event]) -> str {
+    let out: Vec<str> = []
+    for e in events { out.push("${if e.turn is .Started { "Started" } else { "Cleared" }} ${e.problem.key}") }
+    std.text.join(out, ", ")
+}
+
+test "a healthy Drobo has nothing to tell" {
+    let w = Watch {}
+    assert w.tone() is .Quiet
+    assert told(w.see(.Ok(look_of(0x8000, [])))) == ""
+    assert w.tone() is .Good && w.problems.len() == 0
+}
+
+test "a problem is told once, and again when it's over" {
+    let w = Watch {}
+    let first = w.see(.Ok(look_of(0x8010, [(1, 0x86)])))
+    assert first.len() == 2 && first[0].turn is .Started && first[0].name == "Drobo-FS"
+    assert first[1].problem.title.starts_with("Bay 2: ")
+    assert w.tone() is .Bad
+    assert told(w.see(.Ok(look_of(0x8010, [(1, 0x86)])))) == ""
+    // One look without it isn't enough to call it over.
+    assert told(w.see(.Ok(look_of(0x8000, [])))) == ""
+    assert told(w.see(.Ok(look_of(0x8010, [(1, 0x86)])))) == ""
+    assert told(w.see(.Ok(look_of(0x8000, [])))) == ""
+    let over = w.see(.Ok(look_of(0x8000, [])))
+    assert over.len() == 2 && over[0].turn is .Cleared && over[1].turn is .Cleared
+    assert w.tone() is .Good
+}
+
+test "an unreachable Drobo is told after three misses and keeps its other problems" {
+    let w = Watch {}
+    let _ = w.see(.Ok(look_of(0x8004, [])))
+    assert told(w.see(away())) == "" && told(w.see(away())) == ""
+    assert w.tone() is .Warning
+    assert told(w.see(away())) == "Started unreachable"
+    assert told(w.see(away())) == ""
+    assert w.problems.len() == 2 && w.tone() is .Bad
+    assert told(w.see(.Ok(look_of(0x8004, [])))) == "Cleared unreachable"
+    assert w.problems.len() == 1 && w.misses == 0
+}
+
+test "a missed look now and then is nothing" {
+    let w = Watch {}
+    for _ in 0..5u64 {
+        assert told(w.see(.Ok(look_of(0x8000, [])))) == ""
+        assert told(w.see(away())) == "" && told(w.see(away())) == ""
+    }
+}
+
+test "names of problems" {
+    assert slug("Your data isn't protected") == "your_data_isnt_protected"
+    assert slug("Bay 2: Failed!") == "bay_2_failed_"
+}

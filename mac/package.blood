@@ -1,0 +1,15 @@
+/// The Mac app: a menu bar item and a window.
+Package {
+    name: "drobo_admin"
+    version: "0.2.0"
+    entry: "drobo_admin.main"
+    deps: [
+        Dep { name: "drobo" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["drobo_menu_*"]
+        macos: Link { c_sources: ["menubar.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit"] }
+    }
+}

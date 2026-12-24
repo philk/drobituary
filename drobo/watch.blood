@@ -1,0 +1,144 @@
+/// Notices when something goes wrong with a Drobo, and when it's over.
+namespace drobo
+
+@derive(Eq)
+pub struct Problem {
+    /// Stays the same for as long as the problem lasts.
+    pub key: str
+    pub tone: Tone
+    pub title: str
+    pub detail: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Turn { Started, Cleared, Test }
+
+/// Something to tell the owner.
+@derive(Eq)
+pub struct Event {
+    pub turn: Turn
+    pub problem: Problem
+    pub name: str = ""
+    pub serial: str = ""
+}
+
+/// What's going on with one Drobo, from one look to the next.
+pub struct Watch {
+    pub status: Option<Status> = .None
+    /// Everything that's wrong now, the unreachable Drobo itself included.
+    pub problems: Vec<Problem> = []
+    /// How many looks in a row each of `problems` has been absent.
+    priv absent: Vec<u64> = []
+    /// How many looks in a row failed.
+    pub misses: u64 = 0
+}
+
+pub fn Watch.new() -> Watch { Watch {} }
+
+/// A Drobo that's busy or restarting can miss a look or two.
+pub const MISSES_ALLOWED: u64 = 3
+/// Codes can flicker while drives are being rearranged.
+const LOOKS_TO_CLEAR: u64 = 2
+const UNREACHABLE: str = "unreachable"
+
+/// What the owner should know about, from the whole Drobo and from each bay.
+pub fn Status.problems(s: Status) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for m in s.messages() {
+        if !(m.tone is .Good) { out.push(Problem { key: slug(m.title), tone: m.tone, title: m.title.clone(), detail: m.detail.clone() }) }
+    }
+    for b in s.bays {
+        let now = b.state()
+        if now.tone is .Bad || now.tone is .Warning { out.push(Problem { key: "bay_${b.number}_${b.code}", tone: now.tone, title: "Bay ${b.number}: ${now.title}" }) }
+    }
+    out
+}
+
+/// Takes in one look and returns what changed.
+pub fn Watch.see(mut w: Watch, move seen: Result<Status, DroboError>) -> Vec<Event> {
+    let now: Vec<Problem> = []
+    match move seen {
+        .Ok(s) => {
+            w.misses = 0
+            now = s.problems()
+            w.status = .Some(move s)
+        }
+        .Err(e) => {
+            w.misses += 1
+            if w.misses < MISSES_ALLOWED { return [] }
+            // Nothing is known about the other problems, so they stay as they were.
+            now = w.problems.clone()
+            let gone = Problem { key: UNREACHABLE.clone(), tone: .Bad, title: "The Drobo can't be reached", detail: e.why }
+            if !holds(now, UNREACHABLE) { now.push(move gone) }
+        }
+    }
+    let out: Vec<Event> = []
+    for p in now {
+        if !holds(w.problems, p.key) {
+            out.push(w.event(.Started, p))
+            w.problems.push(p.clone())
+            w.absent.push(0)
+        }
+    }
+    let kept: Vec<Problem> = []
+    let absent: Vec<u64> = []
+    for i in 0..w.problems.len() {
+        let p = w.problems[i]
+        let n = if holds(now, p.key) { 0 } else { w.absent[i] + 1 }
+        // One answer is all it takes to be reachable.
+        if n >= LOOKS_TO_CLEAR || (n > 0 && p.key == UNREACHABLE) { out.push(w.event(.Cleared, p)) }
+        else {
+            kept.push(p.clone())
+            absent.push(n)
+        }
+    }
+    w.problems = move kept
+    w.absent = move absent
+    out
+}
+
+priv fn Watch.event(w: Watch, turn: Turn, p: Problem) -> Event {
+    let e = Event { turn, problem: p.clone() }
+    if w.status is .Some(s) {
+        e.name = s.name.clone()
+        e.serial = s.serial.clone()
+    }
+    e
+}
+
+/// The worst tone there is now: what colour a single light would have.
+pub fn Watch.tone(w: Watch) -> Tone {
+    let worst: Tone = if w.status is .None { .Quiet } else { .Good }
+    for p in w.problems {
+        if rank(p.tone) > rank(worst) { worst = p.tone }
+    }
+    worst
+}
+
+priv fn rank(t: Tone) -> u64 {
+    match t {
+        .Quiet => 0
+        .Good => 1
+        .Busy => 2
+        .Warning => 3
+        .Bad => 4
+    }
+}
+
+priv fn holds(list: [Problem], key: str) -> bool {
+    for p in list {
+        if p.key == key { return true }
+    }
+    false
+}
+
+/// A title as a name: small letters, digits and underscores.
+fn slug(title: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..title.len() {
+        let c = ascii_lower(title).byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_byte(c) }
+        else if c != '\'' && out.len() > 0 && out.view_of()[out.len() - 1] != '_' { out.push_byte('_') }
+    }
+    lossy(out)
+}

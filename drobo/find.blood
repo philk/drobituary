@@ -1,0 +1,109 @@
+/// Looks for Drobos on the local network by trying every address near this Mac's own. Drobo Dashboard
+/// broadcasts instead, but only part of that message's layout is known.
+namespace drobo
+
+pub struct Found {
+    pub ip: str
+    pub name: str
+    pub serial: str
+}
+
+/// How many addresses to try at once. macOS gives a program 256 open files.
+const BATCH: u64 = 64
+const BATCH_WAIT: u64 = 400_000_000
+const GREETING_WAIT: u64 = 4_000_000_000
+
+pub fn find_drobos() -> Vec<Found> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DroboError } {
+    let ours = std.sys.Net.local_addrs() catch { _ => fail DroboError { kind: .Unreachable, why: "This Mac isn't on a network." } }
+    let nets: Vec<u32> = []
+    let own: Vec<u32> = []
+    for a in ours {
+        own.push(a.bits())
+        let net = a.bits() & 0xFFFF_FF00
+        if is_private(a.bits()) && !nets.contains(net) { nets.push(net) }
+    }
+    if nets.len() == 0 { fail DroboError { kind: .Unreachable, why: "This Mac isn't on a home or office network." } }
+    let out: Vec<Found> = []
+    for net in nets {
+        let host: u32 = 1
+        while host < 255 {
+            let batch: Vec<u32> = []
+            while host < 255 && batch.len() < BATCH {
+                if !own.contains(net + host) { batch.push(net + host) }
+                host += 1
+            }
+            for ip in listening(batch, STATUS_PORT) {
+                if greet(std.sys.Ipv4Addr.from_bits(ip), STATUS_PORT) is .Some(f) { out.push(f.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// Reads an address the owner typed. The commands aren't encrypted and the Drobo has no defences, so it
+/// has to be on a home or office network.
+pub fn local_address(text: str) -> std.sys.Ipv4Addr fails { DroboError } {
+    let ip = std.sys.Ipv4Addr.parse(text.trim()) catch { _ => fail DroboError { kind: .Unreachable, why: "Enter the Drobo's IP address, like 192.168.1.40." } }
+    let first = ip.octets()[0]
+    if !is_private(ip.bits()) && first != 127 && first != 169 { fail DroboError { kind: .Unreachable, why: "That isn't an address on a home or office network." } }
+    ip
+}
+
+pub fn is_private(ip: u32) -> bool { ip >> 24 == 10 || ip >> 20 == 0xAC1 || ip >> 16 == 0xC0A8 }
+
+/// Which of these addresses accept a connection on `port`.
+fn listening(ips: [u32], port: u16) -> Vec<u32> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<u32> = []
+    let waiting = Vec.new_linear<std.os.Fd>()
+    let who: Vec<u32> = []
+    let up: Vec<bool> = []
+    match try std.sys.Poll.open() {
+        .Ok(p) => {
+            for ip in ips {
+                match try std.sys.Net.connect_start(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port)) {
+                    .Ok(started) => {
+                        let fd = match move started {
+                            .Connected(fd) => fd
+                            .InProgress(fd) => fd
+                        }
+                        let _ = try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: who.len() }, std.sys.Interest.of(.Writable))
+                        waiting.push_linear(move fd)
+                        who.push(ip)
+                        up.push(false)
+                    }
+                    .Err(_) => {}
+                }
+            }
+            let end = std.sys.Clock.now() + BATCH_WAIT
+            loop {
+                let now = std.sys.Clock.now()
+                if now >= end { break }
+                let events: Vec<std.sys.PollEvent> = []
+                let _ = try std.sys.Poll.wait(mut p, mut events, .Some(end - now))
+                for e in events {
+                    if e.token.raw < up.len() {
+                        up[e.token.raw] = true
+                        let _ = try std.sys.Poll.deregister_fd(mut p, waiting[e.token.raw].borrow())
+                    }
+                }
+            }
+            let _ = try std.sys.Poll.close(mut p)
+        }
+        .Err(_) => {}
+    }
+    let i: u64 = 0
+    waiting.drain_with { move fd =>
+        if up[i] && (try std.sys.Net.connect_finish(fd)).is_ok() { out.push(who[i]) }
+        std.sys.Net.close_quiet(move fd)
+        i += 1
+    }
+    out
+}
+
+/// Listens to what a device says when it's connected to. Nothing is sent to it.
+fn greet(ip: std.sys.Ipv4Addr, port: u16) -> Option<Found> needs { std.sys.Net, std.sys.Poll } {
+    let fd = dial(ip, port) catch { _ => return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    let s = next_status(fd, GREETING_WAIT) catch { _ => return .None }
+    .Some(Found { ip: ip.text(), name: s.name.clone(), serial: s.serial.clone() })
+}

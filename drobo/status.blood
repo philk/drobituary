@@ -1,0 +1,150 @@
+/// What the Drobo says about itself: health, space and drives. Read-only.
+namespace drobo
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Good, Busy, Warning, Bad, Quiet }
+
+pub struct Message {
+    pub tone: Tone
+    pub title: str
+    pub detail: str = ""
+}
+
+/// One drive bay. The FS doesn't say what make a drive is or how many errors it's had.
+@derive(Copy, Eq)
+pub struct Bay {
+    pub number: u64
+    pub code: u64
+    pub bytes: u64
+}
+
+pub struct Status {
+    /// What commands are addressed to.
+    pub serial: str = ""
+    pub name: str = ""
+    pub firmware: str = ""
+    pub code: u64 = 0
+    /// Where the file server is in starting up or repairing itself.
+    pub stage: u64 = 0
+    pub relayout_left: u64 = 0
+    pub total: u64 = 0
+    pub used: u64 = 0
+    pub free: u64 = 0
+    /// Hundredths of a percent.
+    pub yellow: u64 = 8500
+    pub red: u64 = 9500
+    pub bays: Vec<Bay> = []
+}
+
+const MAX_BAYS: u64 = 16
+
+pub fn Status.parse(xml_bytes: [u8]) -> Status fails { BadXml } {
+    let doc = Node.parse(xml_bytes)?
+    let .Some(n) = doc.deep("ESATMUpdate") else { fail BadXml { why: "The Drobo's status isn't in the form this app knows." } }
+    let s = Status {
+        serial: first_of(n, "mESAID", "mSerial"),
+        name: first_of(n, "mName", "mDroboName"),
+        firmware: n.value("mVersion"),
+        code: n.number("mStatus"),
+        stage: n.number("DNASStatus"),
+        relayout_left: n.number("mRelayoutCount"),
+        total: n.number("mTotalCapacityProtected"),
+        used: n.number("mUsedCapacityProtected"),
+        free: n.number("mFreeCapacityProtected"),
+    }
+    if n.number("mYellowThreshold") > 0 { s.yellow = n.number("mYellowThreshold") }
+    if n.number("mRedThreshold") > 0 { s.red = n.number("mRedThreshold") }
+    if n.index("mSlotsExp") is .Some(at) {
+        for slot in n.kids[at].kids {
+            if s.bays.len() == MAX_BAYS { break }
+            s.bays.push(Bay {
+                number: slot.number("mSlotNumber") + 1,
+                code: slot.number("mStatus"),
+                bytes: slot.number("mPhysicalCapacity"),
+            })
+        }
+    }
+    s
+}
+
+priv fn first_of(n: Node, a: str, b: str) -> str {
+    let v = n.value(a)
+    if v.len() > 0 { v } else { n.value(b) }
+}
+
+/// Whether the bits in `mask` are exactly `want`.
+priv fn bits(code: u64, mask: u64, want: u64) -> bool { code & mask == want }
+
+/// Everything the Drobo is telling its owner, worst first. The bits and their order are the ones Drobo
+/// Dashboard's status page uses.
+pub fn Status.messages(s: Status) -> Vec<Message> {
+    let c = s.code
+    let out: Vec<Message> = []
+    if c & 0x20 != 0 { out.push(Message { tone: .Bad, title: "Too many drives are missing", detail: "Put the drives you removed back in." }) }
+    if c & 0x800 != 0 { out.push(Message { tone: .Bad, title: "The drives don't match", detail: "Too many drives may have been removed or replaced at once. Put the old ones back, then change one at a time." }) }
+    if c & 0x8 != 0 { out.push(Message { tone: .Bad, title: "No drives found", detail: "Insert a drive." }) }
+    if c & 0x40000 != 0 { out.push(Message { tone: .Bad, title: "These drives came from a first-generation Drobo", detail: "This Drobo can't read them. Copy the data off using the old Drobo." }) }
+    if c & 0x1000 != 0 { out.push(Message { tone: .Bad, title: "This firmware can't read these drives", detail: "They were last used by a Drobo with newer firmware." }) }
+    if c & 0x10 != 0 { out.push(Message { tone: .Bad, title: "A drive has failed", detail: "Replace the drive whose light is blinking red." }) }
+    if c & 0x100 != 0 { out.push(Message { tone: .Bad, title: "The Drobo is full", detail: "Add a drive, or replace one with a larger drive." }) }
+    if bits(c, 0x202, 0x2) { out.push(Message { tone: .Bad, title: "Almost out of space", detail: "Add a drive, or replace one with a larger drive." }) }
+    if bits(c, 0x240, 0x40) { out.push(Message { tone: .Bad, title: "Your data isn't protected", detail: "Another drive failure would lose data. One-drive protection needs at least 2 drives and two-drive protection needs 3." }) }
+    if c & 0x200 != 0 { out.push(Message { tone: .Busy, title: "Rebuilding data protection", detail: "You can keep using your files. Don't remove drives or switch the Drobo off until this finishes." }) }
+    if bits(c, 0x206, 0x4) { out.push(Message { tone: .Warning, title: "Running low on space", detail: "Add a drive, or replace one with a larger drive." }) }
+    if c & 0x10000000 != 0 { out.push(Message { tone: .Warning, title: "The Drobo reports a problem it doesn't explain" }) }
+    match s.stage {
+        1 => out.push(Message { tone: .Busy, title: "Starting up" }),
+        2 => out.push(Message { tone: .Busy, title: "Opening the file system" }),
+        3 => out.push(Message { tone: .Busy, title: "Preparing the drives", detail: "Leave the Drobo switched on. This can take 20 minutes." }),
+        4 => out.push(Message { tone: .Bad, title: "The file system didn't open" }),
+        5 => out.push(Message { tone: .Busy, title: "Almost ready", detail: "This can take 5 minutes." }),
+        7 | 9 => out.push(Message { tone: .Busy, title: "Checking the file system", detail: "This can take more than a day. Don't switch the Drobo off." }),
+        8 => out.push(Message { tone: .Warning, title: "The file system check finished with errors", detail: "Restart the Drobo to see if the problem is still there." }),
+        _ => {}
+    }
+    if out.len() == 0 { out.push(Message { tone: .Good, title: "Healthy" }) }
+    out
+}
+
+/// Whether switching off or restarting now could interrupt work on the drives.
+pub fn Status.busy(s: Status) -> bool { s.code & 0x200 != 0 || s.stage == 3 || s.stage == 7 || s.stage == 9 }
+
+/// How many bays hold a drive that works.
+pub fn Status.drives(s: Status) -> u64 {
+    let n: u64 = 0
+    for b in s.bays {
+        if b.has_drive() && !(b.state().tone is .Bad && b.code >= 0x80) { n += 1 }
+    }
+    n
+}
+
+pub fn Bay.has_drive(b: Bay) -> bool { b.code != 0x80 && b.code != 0x81 && b.bytes > 0 }
+
+pub fn Bay.state(b: Bay) -> Message {
+    match b.code {
+        1 => Message { tone: .Bad, title: "Add or replace a drive here" }
+        2 => Message { tone: .Warning, title: "Add a drive here soon" }
+        3 => Message { tone: .Good, title: "Healthy" }
+        4 => Message { tone: .Busy, title: "Rebuilding, don't remove" }
+        0x80 => Message { tone: .Quiet, title: "Empty" }
+        0x81 => Message { tone: .Bad, title: "Drive removed" }
+        0x86 => Message { tone: .Bad, title: "Failed, replace this drive" }
+        _ => Message { tone: .Warning, title: "Unknown state ${b.code}" }
+    }
+}
+
+pub const GB: u64 = 1_000_000_000
+
+/// Bytes as drive makers count them.
+pub fn size_text(bytes: u64) -> str {
+    let (unit, name) = if bytes >= 1000 * GB { (1000 * GB, "TB") } else { (GB, "GB") }
+    let hundredths = bytes / (unit / 100)
+    let whole = hundredths / 100
+    let part = hundredths % 100
+    if whole >= 100 || part == 0 { "$whole $name" } else { "$whole.${two(part)} $name" }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Used space in hundredths of a percent.
+pub fn Status.fullness(s: Status) -> u64 { if s.total == 0 { 0 } else { (s.used / 1000 * 10_000) / std.num.max(s.total / 1000, 1) } }

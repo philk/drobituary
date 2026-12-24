@@ -1,0 +1,256 @@
+/// The task that talks to the Drobo, so the window never waits for the network. The window sends it one
+/// job at a time and it sends back news.
+namespace drobo
+
+/// Everything read from the Drobo at once. A part that couldn't be read is missing.
+pub struct Settings {
+    pub status: Status = Status {}
+    pub network: Option<Node> = .None
+    pub admin: Option<Node> = .None
+    pub apps: Option<Node> = .None
+    pub shares: Option<Node> = .None
+    pub policy: Option<DiskPolicy> = .None
+    pub brightness: Option<u64> = .None
+    /// What went wrong with the parts that are missing.
+    pub gaps: Vec<str> = []
+}
+
+pub enum Job {
+    Find
+    Connect { address: Address, who: Credentials }
+    Disconnect
+    Refresh
+    Reload
+    SaveNetwork { base: Node, form: NetworkForm }
+    SaveAdmin { admin: Node, apps: Node, form: AdminForm }
+    SaveShares { base: Node, form: SharesForm }
+    SaveDisks { base: DiskPolicy, want: DiskPolicy }
+    SaveBrightness { step: u64 }
+    Run { command: Command }
+    EraseEverything { name: str }
+    SetTime
+    Diagnostics { folder: str }
+}
+
+pub enum News {
+    Found { list: Vec<Found> }
+    /// A connection was made and this is what the Drobo says.
+    Connected { settings: Settings }
+    /// The connection is over. `why` is empty if that's what was asked for.
+    Ended { why: str }
+    Fresh { status: Status }
+    /// All settings, read again.
+    Loaded { settings: Settings }
+    /// The job finished.
+    Done { text: str }
+    Failed { text: str }
+}
+
+const HEARTBEAT: u64 = 5_000_000_000
+/// How many heartbeats go by between looks at the status.
+const BEATS_PER_STATUS: u64 = 6
+const CHECKS: u64 = 5
+const CHECK_GAP_MS: i64 = 1000
+
+/// Does jobs until `jobs` closes.
+pub fn run_worker(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let job = jobs.recv() catch { _ => return }
+        if job is .Find {
+            match try find_drobos() {
+                .Ok(list) => { let _ = news.send(.Found(list)) }
+                .Err(e) => { let _ = news.send(.Failed(e.why)) }
+            }
+        } else if move job is .Connect { address, who } {
+            match try Link.open(address, who) {
+                .Ok(link) => {
+                    let _ = news.send(.Connected(load(link)))
+                    let why = converse(mut link, who, jobs, news)
+                    link.close()
+                    let _ = news.send(.Ended(why))
+                }
+                .Err(e) => { let _ = news.send(.Ended(e.why)) }
+            }
+        }
+    }
+}
+
+/// Does jobs for one connected Drobo and returns why that ended.
+priv fn converse(mut link: Link, who: Credentials, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let beats: u64 = 0
+    loop {
+        let next = jobs.recv_timeout(HEARTBEAT)
+        if next is .Err(.Timeout) {
+            beats += 1
+            let beat = try keep_up(mut link, who, beats % BEATS_PER_STATUS == 0, news)
+            if beat is .Err(e) { return e.why }
+            continue
+        }
+        let .Ok(job) = move next else { return "" }
+        if job is .Disconnect || job is .Connect { .. } { return "" }
+        // Nothing of this job has been sent yet, so starting over is safe here and nowhere later.
+        if !link.alive() && (try link.reopen(who)) is .Err(e) { return e.why }
+        let last_words = farewell(job)
+        match try do_job(mut link, move job, jobs, news) {
+            .Ok(_) => if last_words.len() > 0 { return last_words }
+            .Err(e) => {
+                let _ = news.send(.Failed(e.why.clone()))
+                // After anything but a plain no, the two sides may disagree about whose turn it is.
+                if !(e.kind is .Refused) { return e.why }
+            }
+        }
+    }
+}
+
+priv fn keep_up(mut link: Link, who: Credentials, look: bool, news: std.sync.Channel<News>) needs { std.sys.Net, std.sys.Poll } fails { DroboError } {
+    // Nobody is waiting for anything, so a lost session is replaced without a word.
+    if !link.alive() || (try link.heartbeat()) is .Err(_) { link.reopen(who)? }
+    if look {
+        if (try link.refresh()) is .Err(_) { link.reopen(who)? }
+        let _ = news.send(.Fresh(link.status.clone()))
+    }
+}
+
+/// What to say when a job makes the Drobo go away, or "" if it doesn't.
+priv fn farewell(job: Job) -> str {
+    match job {
+        .Run { command: .Restart } => "The Drobo is restarting. Connect again in a few minutes."
+        .Run { command: .ShutDown } => "The Drobo is shutting down. When its lights are off, you can unplug it."
+        .Run { command: .Standby } => "The Drobo is going into standby."
+        .EraseEverything { .. } => "The Drobo is erasing its drives and will restart. Connect again when it's ready."
+        _ => ""
+    }
+}
+
+/// Reads every setting, one after the other.
+pub fn load(link: Link) -> Settings needs { std.sys.Net, std.sys.Poll } {
+    let s = Settings { status: link.status.clone() }
+    s.network = part(link, .Network, "Network", mut s.gaps)
+    s.admin = part(link, .Admin, "Administrator", mut s.gaps)
+    s.apps = part(link, .Apps, "DroboApps", mut s.gaps)
+    s.shares = part(link, .Shares, "Shares", mut s.gaps)
+    match try link.policy() {
+        .Ok(p) => s.policy = .Some(p)
+        .Err(e) => s.gaps.push("Disk settings: ${e.why}")
+    }
+    match try link.brightness() {
+        .Ok(b) => s.brightness = .Some(b)
+        .Err(e) => s.gaps.push("Lights: ${e.why}")
+    }
+    s
+}
+
+priv fn part(link: Link, section: Section, name: str, mut gaps: Vec<str>) -> Option<Node> needs { std.sys.Net, std.sys.Poll } {
+    match try link.section(section) {
+        .Ok(n) => .Some(n)
+        .Err(e) => {
+            gaps.push("$name: ${e.why}")
+            .None
+        }
+    }
+}
+
+priv fn do_job(mut link: Link, move job: Job, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { DroboError } {
+    let serial = link.status.serial.clone()
+    match move job {
+        .Connect { .. } | .Disconnect | .Find => {}
+        .Refresh => {
+            link.refresh()?
+            let _ = news.send(.Fresh(link.status.clone()))
+        }
+        .Reload => {
+            link.refresh()?
+            let _ = news.send(.Loaded(load(link)))
+        }
+        .SaveNetwork { base, form } => {
+            let next = base.clone()
+            form.write(mut next)
+            let seen = save(link, [Section.Network], [base], [next], { now => NetworkForm.read(now[0]).settled() == form.settled() })?
+            report(link, news, seen, "Saved. The Drobo starts using its new network settings when it restarts.")
+        }
+        .SaveAdmin { admin, apps, form } => {
+            let next_admin = admin.clone()
+            let next_apps = apps.clone()
+            form.write(mut next_admin, mut next_apps, serial)
+            let seen = save(link, [Section.Admin, Section.Apps], [admin, apps], [next_admin, next_apps], { now => AdminForm.read(now[0], now[1]) == form.settled() })?
+            report(link, news, seen, "Saved.")
+        }
+        .SaveShares { base, form } => {
+            let next = base.clone()
+            form.write(mut next, serial)
+            let seen = save(link, [Section.Shares], [base], [next], { now => SharesForm.read(now[0]) == form.settled() })?
+            report(link, news, seen, "Saved.")
+        }
+        .SaveDisks { base, want } => {
+            if link.policy()? != base { fail changed_meanwhile() }
+            link.set_policy(want)?
+            let seen = false
+            for i in 0..CHECKS {
+                if i > 0 { std.sys.Clock.sleep(std.time.millis(CHECK_GAP_MS)) }
+                if link.policy()? == want {
+                    seen = true
+                    break
+                }
+            }
+            link.refresh()?
+            report(link, news, seen, if base.dual_redundancy() != want.dual_redundancy() { "Saved. The Drobo now rearranges your data, which can take days. Don't remove drives or switch it off until its status says it's healthy." } else { "Saved." })
+        }
+        .SaveBrightness { step } => {
+            let raw = brightness_value(step)
+            link.set_brightness(raw)?
+            report(link, news, link.brightness()? == raw, "Saved.")
+        }
+        .Run { command } => {
+            link.command(command)?
+            let _ = news.send(.Done(if command is .BlinkLights { "The Drobo's lights are blinking." } else { "Sent." }))
+        }
+        .EraseEverything(name) => {
+            link.erase_everything(name)?
+            let _ = news.send(.Done("Sent."))
+        }
+        .SetTime => {
+            link.set_time()?
+            let _ = news.send(.Done("The Drobo's clock now matches this Mac's."))
+        }
+        .Diagnostics { folder } => {
+            let log = link.diagnostics({ => !jobs.is_closed() })?
+            let path = "$folder/DroboDiag_${serial}_${stamp()}.zip"
+            std.sys.Fs.write_atomic(path, log) catch { e => fail DroboError { kind: .Refused, why: "The diagnostics arrived but couldn't be saved in $folder (${e.kind})." } }
+            let _ = news.send(.Done("Saved $path"))
+        }
+    }
+}
+
+priv fn stamp() -> str needs { std.sys.Clock } {
+    let digits = ""
+    let text = std.time.format_rfc3339(std.sys.Clock.wall())
+    for i in 0..std.num.min(text.len(), 19) {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' { std.text.push_u64(mut digits, (c - '0').to_u64()) } else if c == 'T' { digits.push("_") }
+    }
+    digits
+}
+
+priv fn changed_meanwhile() -> DroboError { DroboError { kind: .Refused, why: "These settings have changed on the Drobo since they were loaded, so nothing was saved. Reload them and make your change again." } }
+
+/// Writes `next` over `bases`, if the Drobo still has `bases`, and checks that the change is there. False
+/// if the Drobo said yes but still shows something else.
+priv fn save(link: Link, sections: [Section], bases: [Node], next: [Node], shows: [Node] -> bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DroboError } {
+    for i in 0..sections.len() {
+        if link.section(sections[i])?.render() != bases[i].render() { fail changed_meanwhile() }
+    }
+    link.put_sections(next)?
+    for k in 0..CHECKS {
+        if k > 0 { std.sys.Clock.sleep(std.time.millis(CHECK_GAP_MS)) }
+        let now: Vec<Node> = []
+        for s in sections { now.push(link.section(s)?) }
+        if shows(now) { return true }
+    }
+    false
+}
+
+/// Sends what the Drobo has now, then how the save went.
+priv fn report(link: Link, news: std.sync.Channel<News>, seen: bool, text: str) needs { std.sys.Net, std.sys.Poll } {
+    let _ = news.send(.Loaded(load(link)))
+    let _ = news.send(if seen { .Done(text.clone()) } else { .Failed("The Drobo accepted the change but still shows something else. What you see now is what it has.") })
+}

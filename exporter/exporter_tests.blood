@@ -1,0 +1,66 @@
+namespace drobo_exporter
+
+priv fn look(code: u64) -> drobo.Status {
+    let p = drobo.Practice.new()
+    p.code = code
+    p.network.set("NasName", "The \"big\" one")
+    drobo.Status.parse(std.bytes.of_str(p.status_xml())) ?? drobo.Status {}
+}
+
+priv fn away() -> Result<drobo.Status, drobo.DroboError> { .Err(drobo.DroboError { kind: .Unreachable, why: "No answer." }) }
+
+test "metrics of a healthy Drobo" {
+    let b = Board { answered_at: 1_700_000_000, posted: 2 }
+    let _ = b.watch.see(.Ok(look(0x8000)))
+    let text = b.render()
+    for line in [
+        "drobo_up 1", "drobo_healthy 1", "drobo_status_code 32768", "drobo_rebuilding 0", "drobo_used_warning_ratio 0.8500"
+        "drobo_last_answer_timestamp_seconds 1700000000", "drobo_webhook_sent_total 2", "drobo_used_bytes 3127104000000"
+        r#"drobo_info{name="The \"big\" one",serial="0db0fakeserial0",firmware="1.2.7 [4.45.10288]"} 1"#
+        r#"drobo_bay_capacity_bytes{bay="1"} 2000398934016"#, r#"drobo_bay_drive_present{bay="5"} 0"#, r#"drobo_bay_healthy{bay="5"} 1"#
+    ] { assert text.contains("\n$line\n") }
+    assert !text.contains("drobo_problem{")
+    // Every line is a comment or "name value", and the last one ends.
+    assert text.ends_with("\n") && !text.contains("\n\n")
+}
+
+test "metrics of a Drobo in trouble, and then of one that's gone" {
+    let b = Board {}
+    let _ = b.watch.see(.Ok(look(0x8010)))
+    assert b.render().contains(r#"drobo_problem{problem="a_drive_has_failed",severity="critical",title="A drive has failed"} 1"#)
+    assert b.render().contains("\ndrobo_healthy 0\n")
+    let _ = b.watch.see(away())
+    assert b.render().starts_with("# HELP drobo_up") && b.render().contains("\ndrobo_up 0\n") && b.render().contains("\ndrobo_used_bytes ")
+    for _ in 0..2u64 { let _ = b.watch.see(away()) }
+    assert !b.render().contains("\ndrobo_used_bytes ") && b.render().contains(r#"problem="unreachable""#)
+}
+
+test "a Drobo that has never answered" {
+    let text = Board {}.render()
+    assert text.contains("\ndrobo_up 0\n") && !text.contains("drobo_capacity_bytes")
+}
+
+test "options" {
+    provide { std.sys.Host } {
+        let o = read_options(["--drobo", "192.168.1.40", "--port", "9000", "--every", "60"])?
+        assert o.port == 9000 && o.plan.every_seconds == 60 && o.plan.address is .Some(_) && o.plan.hook == ""
+        for bad in ["--drobo", "--drobo 8.8.8.8", "--drobo x", "--drobo 10.0.0.2 --port 0", "--drobo 10.0.0.2 --every 1", "--nope 1", "--drobo 10.0.0.2 --webhook-file /nonexistent/file"] {
+            assert (try read_options(bad.split(" "))) is .Err(_)
+        }
+    }
+}
+
+test "pages" {
+    provide { std.sys.Host } {
+        let board = std.sync.Shared.new_mutex(Board { looked_ns: std.sys.Clock.now() })
+        provide { Pages(board, 60), http.Call.Loopback } {
+            let m = http.call(.Get, "/metrics")
+            assert m.status == 200 && m.header("content-type") == .Some("text/plain; version=0.0.4; charset=utf-8")
+            assert http.call(.Get, "/healthz").status == 200
+            assert http.call(.Get, "/nope").status == 404 && http.call(.Post, "/metrics").status == 405
+        }
+        std.sync.Shared.with_mutex(board, { mut b => b.looked_ns = 0 })
+        provide { Pages(board, 0), http.Call.Loopback } { assert http.call(.Get, "/healthz").status == 503 }
+        std.sync.Shared.release_mutex(move board)
+    }
+}

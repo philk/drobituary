@@ -1,0 +1,66 @@
+namespace drobo
+
+priv fn sample() -> Event {
+    Event { turn: .Started, problem: Problem { key: "low", tone: .Warning, title: "Running <low> & \"slow\"", detail: "Add a drive." }, name: "Attic", serial: "0db0fakeserial0" }
+}
+
+test "each service gets its own form" {
+    assert hook_style("https://hooks.slack.com/services/T/B/x") is .Slack
+    assert hook_style("https://discord.com/api/webhooks/1/x") is .Discord
+    assert hook_style("https://example.com/hooks.slack.com") is .Json
+    assert hook_style("https://hooks.slack.com.example.com/x") is .Json
+    assert hook_body(.Slack, sample()) == r#"{"text":"Attic: Running &lt;low&gt; &amp; \"slow\". Add a drive."}"#
+    assert hook_body(.Discord, sample()).contains(r#""allowed_mentions":{"parse":[]}"#)
+    let c = std.json.Cursor.new(std.bytes.of_str(hook_body(.Json, sample())))
+    assert c.field("event")?.as_str()? == "started" && c.field("severity")?.as_str()? == "warning"
+    assert c.field("drobo")?.field("serial")?.as_str()? == "0db0fakeserial0"
+}
+
+test "webhook addresses" {
+    for ok in ["", "https://example.com/x?y=1", "http://10.0.0.5:8080/", "HTTPS://user:pw@example.com"] { assert hook_problem(ok) is .None }
+    for bad in ["example.com", "ftp://example.com/", "file:///etc/passwd", "https://", "https:///x", "https://a b", "https://a\nurl = b"] { assert hook_problem(bad) is .Some(_) }
+}
+
+test "values can't break out of curl's settings" {
+    assert curl_quote("a\"b\\c\nd") == r#""a\"b\\c\nd""#
+}
+
+/// Takes one request, answers with `status` and returns what arrived.
+priv fn catch_one(listener: std.os.Fd, status: str) -> str needs { std.sys.Net, std.sys.Poll } {
+    if !(readable(listener, 10_000_000_000) ?? false) { return "nobody came" }
+    match try std.sys.Net.accept(listener) {
+        .Ok(fd) => {
+            let all = std.bytes.Bytes.new()
+            while !lossy(all).contains("}}") && (readable(fd, 5_000_000_000) ?? false) {
+                let n = std.sys.Net.recv_upto(fd, mut all, 4096) ?? 0
+                if n == 0 { break }
+            }
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+            std.sys.Net.close_quiet(move fd)
+            lossy(all)
+        }
+        .Err(_) => "accept failed"
+    }
+}
+
+test "an alert is posted, and a refusal is reported without the address" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(l)?}/secret-part"
+        for status in ["204 No Content", "403 Forbidden"] {
+            let got = ""
+            let why = ""
+            scope {
+                let server = fork { catch_one(l, status) }
+                let sent = try post_event(url, sample())
+                if sent is .Err(e) { why = e.why.clone() }
+                got = std.tasks.Task.join_ok(move server)
+            }
+            assert got.starts_with("POST /secret-part HTTP/1.1")
+            assert got.contains("Content-Type: application/json") && got.contains("\"title\":\"Running <low>")
+            if status.starts_with("204") { assert why == "" }
+            else { assert why.contains("403") && !why.contains("secret-part") }
+        }
+    }
+}

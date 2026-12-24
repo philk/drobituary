@@ -1,0 +1,187 @@
+/// The real client and worker, over real sockets on this Mac, against the practice Drobo.
+namespace drobo
+
+/// Connects to a practice Drobo in the state `start` and does the jobs. Returns the state it ends in and
+/// the news as short lines, each "kind: text".
+priv fn play(move start: Practice, who: Credentials, move todo: Vec<Job>) -> (Practice, Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let lines: Vec<str> = []
+    let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move a)
+    let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move b)
+    let address = Address { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), status_port: std.sys.Net.local_port(a)?, command_port: std.sys.Net.local_port(b)? }
+    let drobo = Mutex.new(move start)
+    let stop = Atomic.new(false)
+    let jobs = std.sync.Channel.new<Job>(0)
+    let news = std.sync.Channel.new<News>(0)
+    let _ = jobs.send(.Connect { address, who: who.clone() })
+    for j in move todo { let _ = jobs.send(move j) }
+    let _ = jobs.send(.Disconnect)
+    jobs.close()
+    scope {
+        let server = fork { run_practice(a, b, drobo, stop) }
+        run_worker(jobs, news)
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move server)
+    }
+    news.close()
+    while (try news.recv()).ok() is .Some(n) { lines.push(line(n)) }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move news)
+    (Mutex.into_inner(move drobo), move lines)
+}
+
+priv fn line(n: News) -> str {
+    match n {
+        .Found(list) => "found: ${list.len()}"
+        .Connected(s) => "connected: ${s.gaps.len()} gaps"
+        .Ended(why) => "ended: $why"
+        .Fresh(s) => "fresh: ${s.name}"
+        .Loaded(s) => "loaded: ${s.gaps.len()} gaps"
+        .Done(text) => "done: $text"
+        .Failed(text) => "failed: $text"
+    }
+}
+
+test "connecting reads everything and leaves everything as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (p, got) = play(Practice.new(), Credentials {}, [Job.Refresh, Job.Reload])?
+        assert got == ["connected: 0 gaps", "fresh: Drobo-FS", "loaded: 0 gaps", "ended: "]
+        let first = Practice.new()
+        assert p.network.render() == first.network.render() && p.shares.render() == first.shares.render()
+        for c in p.heard { assert c == 0x25 || (c >= 0x18 && c <= 0x21) || c == 0x27 || c == 0x29 }
+    }
+}
+
+test "every setting saves and is there afterwards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let start = Practice.new()
+        let network = NetworkForm { name: "Attic", manual: true, ip: "192.168.1.9", ..NetworkForm.read(start.network) }
+        let shares = SharesForm.read(start.shares)
+        let _ = shares.shares.remove(1)?
+        shares.shares.push(ShareForm { name: "Music", volume: "Volume1", grants: [Grant { user: "kim", access: .Write }] })
+        shares.shares[0].name = "Open"
+        shares.users.push(UserForm { name: "lee", password: "pw" })
+        shares.remove_user(0)
+        let (p, got) = play(Practice.new(), Credentials {}, [
+            Job.SaveNetwork { base: start.network.clone(), form: network },
+            Job.SaveAdmin { admin: start.admin.clone(), apps: start.apps.clone(), form: AdminForm { username: "boss", password: "pw", again: "pw", apps: false } },
+            Job.SaveShares { base: start.shares.clone(), form: shares },
+            Job.SaveDisks { base: start.policy, want: start.policy.with(true, true) },
+            Job.SaveBrightness { step: 3 },
+            Job.SetTime,
+        ])?
+        let done: u64 = 0
+        for l in got {
+            assert !l.starts_with("failed")
+            if l.starts_with("done") { done += 1 }
+        }
+        assert done == 6
+        assert p.network.value("NasName") == "Attic" && NetworkForm.read(p.network).ip == "192.168.1.9"
+        assert p.admin.value("UserName") == "boss" && !p.apps.flag("Enabled")
+        assert reveal(p.admin.value("Password"), settings_key(p.serial)) == .Some("pw")
+        let now = SharesForm.read(p.shares)
+        assert now.shares.len() == 3 && now.shares[0].name == "Open" && now.shares[1].name == "Backups" && now.shares[2].name == "Music"
+        assert now.users.len() == 2 && now.users[0].name == "kim" && now.users[1].name == "lee"
+        assert now.shares[2].access("kim") is .Write
+        assert p.policy == DiskPolicy { features: 0x7, spin_down_minutes: 14 }
+        assert p.brightness == 5
+        assert p.unix_time > 1_700_000_000
+    }
+}
+
+test "tools" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (p, got) = play(Practice.new(), Credentials {}, [
+            Job.Run { command: .BlinkLights },
+            Job.Run { command: .Restart },
+            Job.Refresh,
+        ])?
+        assert p.heard.contains(0x00) && p.heard.contains(0x23)
+        // Restarting ends the conversation, so the job after it isn't sent to a Drobo that's going away.
+        assert got[got.len() - 1].starts_with("ended: The Drobo is restarting")
+    }
+}
+
+test "a setting somebody else changed isn't overwritten" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stale = Practice.new().network
+        stale.set("NasWorkgroup", "OLD")
+        let (p, got) = play(Practice.new(), Credentials {}, [Job.SaveNetwork { base: stale, form: NetworkForm { name: "Mine", ..NetworkForm.read(stale) } }])?
+        assert got[1].starts_with("failed: These settings have changed")
+        assert p.network.value("NasName") == "Drobo-FS" && !p.heard.contains(0x17)
+    }
+}
+
+test "a refusal is reported and the conversation goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = Practice.new()
+        d.refuse = [0x26, 0x19]
+        let (p, got) = play(move d, Credentials {}, [Job.SaveBrightness { step: 1 }, Job.Refresh])?
+        assert got == ["connected: 1 gaps", "failed: The Drobo refused (code 1).", "fresh: Drobo-FS", "ended: "]
+        assert p.brightness == 40
+    }
+}
+
+test "a session the Drobo ended is replaced before the next job" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = Practice.new()
+        d.leave_after = [0x00]
+        let (p, got) = play(move d, Credentials {}, [Job.Run { command: .BlinkLights }, Job.SetTime, Job.Run { command: .BlinkLights }, Job.SaveBrightness { step: 1 }])?
+        for l in got { assert !l.starts_with("failed") }
+        assert p.sessions == 3 && p.brightness == brightness_value(1) && got[got.len() - 1] == "ended: "
+    }
+}
+
+test "a lost answer to a change is never sent twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = Practice.new()
+        d.hang_up = [0x17]
+        let base = Practice.new().network
+        let (p, got) = play(move d, Credentials {}, [Job.SaveNetwork { base: base, form: NetworkForm { name: "Once", ..NetworkForm.read(base) } }, Job.Refresh])?
+        let sent: u64 = 0
+        for c in p.heard { if c == 0x17 { sent += 1 } }
+        assert sent == 1
+        assert got[1].contains("may or may not have been saved")
+        assert got[2].starts_with("ended: ") && got.len() == 3
+    }
+}
+
+test "signing in" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (_, good) = play(Practice.new(), Credentials { username: "admin", password: "practice" }, [])?
+        assert good[0] == "connected: 0 gaps"
+        let (p, bad) = play(Practice.new(), Credentials { username: "admin", password: "wrong" }, [])?
+        assert bad == ["ended: The administrator name or password is wrong."]
+        assert !p.signed_in
+    }
+}
+
+test "finding a Drobo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move b)
+        let port = std.sys.Net.local_port(a)?
+        let me = std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+        let drobo = Mutex.new(Practice.new())
+        let stop = Atomic.new(false)
+        let open: Vec<u32> = []
+        let closed: Vec<u32> = []
+        let found: Option<Found> = .None
+        scope {
+            let server = fork { run_practice(a, b, drobo, stop) }
+            open = listening([me.bits()], port)
+            // Nothing listens on port 1.
+            closed = listening([me.bits()], 1)
+            found = greet(me, port)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server)
+        }
+        let p = Mutex.into_inner(move drobo)
+        assert open == [me.bits()] && closed.len() == 0
+        assert found is .Some(f) && f.serial == p.serial && f.ip == "127.0.0.1"
+        assert p.heard.len() == 0
+    }
+}

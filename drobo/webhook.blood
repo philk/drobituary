@@ -1,0 +1,125 @@
+/// Tells the outside world about an event by posting JSON to an address of the owner's.
+///
+/// curl does the sending. Blood's own TLS isn't ready for real use yet, and both macOS and Linux have curl.
+namespace drobo
+
+@derive(Copy, Eq, Show)
+pub enum HookStyle {
+    /// Every field, for scripts and automation tools.
+    Json
+    Slack
+    Discord
+}
+
+/// Slack and Discord only take messages in their own form.
+pub fn hook_style(url: str) -> HookStyle {
+    let host = host_of(url)
+    if host == "hooks.slack.com" { .Slack }
+    else if host == "discord.com" || host == "discordapp.com" { .Discord }
+    else { .Json }
+}
+
+/// What's wrong with a webhook address, if anything. An empty one means no webhook.
+pub fn hook_problem(url: str) -> Option<str> {
+    if url.len() == 0 { return .None }
+    for i in 0..url.len() {
+        if url.byte(i) <= ' ' || url.byte(i) == 0x7F { return .Some("The webhook address can't have spaces in it.") }
+    }
+    if host_of(url).len() == 0 { return .Some("The webhook address must start with https:// or http://.") }
+    .None
+}
+
+/// The host in small letters, or "" if this isn't a web address.
+priv fn host_of(url: str) -> str {
+    let small = ascii_lower(url)
+    let rest = if small.starts_with("https://") { small[8..small.len()].clone() } else if small.starts_with("http://") { small[7..small.len()].clone() } else { return "" }
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let host = rest[0..end].clone()
+    // Leave out "user:password@" and ":port".
+    let parts = host.split("@")
+    let last = parts[parts.len() - 1].clone()
+    last.split(":")[0].clone()
+}
+
+pub fn Event.severity(e: Event) -> str {
+    match e.problem.tone {
+        .Bad => "critical"
+        .Warning => "warning"
+        _ => "info"
+    }
+}
+
+/// The event in one line, for people.
+pub fn Event.text(e: Event) -> str {
+    let who = if e.name.len() > 0 { e.name.clone() } else { "Drobo" }
+    match e.turn {
+        .Started => if e.problem.detail.len() > 0 { "$who: ${e.problem.title}. ${e.problem.detail}" } else { "$who: ${e.problem.title}." }
+        .Cleared => "$who: No longer the case: ${e.problem.title}."
+        .Test => "$who: This is a test. Alerts will arrive here."
+    }
+}
+
+pub fn test_event(name: str, serial: str) -> Event { Event { turn: .Test, problem: Problem { key: "test", tone: .Quiet, title: "Test" }, name: name.clone(), serial: serial.clone() } }
+
+pub fn hook_body(style: HookStyle, e: Event) -> str {
+    let out = std.bytes.Bytes.new()
+    match style {
+        .Slack => {
+            // Slack reads these three characters as markup.
+            out.push_str("{\"text\":")
+            std.json.push_str(mut out, e.text().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+            out.push_str("}")
+        }
+        .Discord => {
+            out.push_str("{\"content\":")
+            std.json.push_str(mut out, e.text())
+            // Nothing in the text may ping anybody.
+            out.push_str(",\"allowed_mentions\":{\"parse\":[]}}")
+        }
+        .Json => {
+            put(mut out, "{", "event", match e.turn { .Started => "started", .Cleared => "cleared", .Test => "test" })
+            put(mut out, ",", "problem", e.problem.key)
+            put(mut out, ",", "severity", e.severity())
+            put(mut out, ",", "title", e.problem.title)
+            put(mut out, ",", "detail", e.problem.detail)
+            put(mut out, ",", "text", e.text())
+            put(mut out, ",\"drobo\":{", "name", e.name)
+            put(mut out, ",", "serial", e.serial)
+            out.push_str("}}")
+        }
+    }
+    lossy(out)
+}
+
+priv fn put(mut out: std.bytes.Bytes, before: str, key: str, value: str) {
+    out.push_str(before)
+    std.json.push_str(mut out, key)
+    out.push_str(":")
+    std.json.push_str(mut out, value)
+}
+
+const SEND_TIMEOUT: u64 = 60_000_000_000
+
+/// Posts an event. The address is a secret, so it goes to curl through a pipe, where other users of the
+/// computer can't see it, and never into an error message. This tries once: curl's own --retry makes some
+/// versions of it report success after a failure.
+pub fn post_event(url: str, e: Event) needs { std.sys.Process } fails { DroboError } {
+    if url.len() == 0 { fail hook_failed("There's no webhook address.") }
+    if hook_problem(url) is .Some(why) { fail hook_failed(why) }
+    let cmd = std.sys.command("curl")
+    for a in ["--disable", "--silent", "--show-error", "--fail", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "15", "--output", "/dev/null", "--config", "-"] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, SEND_TIMEOUT)
+    let settings = "url = ${curl_quote(url)}\nheader = \"Content-Type: application/json\"\ndata-raw = ${curl_quote(hook_body(hook_style(url), e))}\n"
+    let child = std.sys.spawn_stdin(cmd) catch { _ => fail hook_failed("curl isn't installed.") }
+    // If curl is already gone, its exit says why.
+    let _ = try child.write_all(std.bytes.of_str(settings))
+    let out = child.close() catch { _ => fail hook_failed("curl didn't finish.") }
+    if out.timed_out { fail hook_failed("It took too long.") }
+    if !(out.status is .Code(0)) { fail hook_failed(out.stderr.replace(url, "…").trim()) }
+}
+
+priv fn hook_failed(why: str) -> DroboError { DroboError { kind: .Refused, why: "The webhook wasn't sent. $why" } }
+
+/// A value for a curl config file.
+fn curl_quote(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")}\"" }

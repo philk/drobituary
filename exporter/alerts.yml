@@ -1,0 +1,21 @@
+# Prometheus alerting rules, for alerting there instead of with the webhook.
+groups:
+  - name: drobo
+    rules:
+      - alert: DroboDown
+        expr: drobo_up == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "The Drobo doesn't answer"
+      - alert: DroboProblem
+        expr: drobo_problem{severity=~"warning|critical", problem!="unreachable"} == 1
+        for: 1m
+        annotations:
+          summary: "Drobo: {{ $labels.title }}"
+      - alert: DroboExporterDown
+        expr: up{job="drobo"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "The Drobo exporter doesn't answer Prometheus"

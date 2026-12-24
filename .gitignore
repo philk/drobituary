@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/drobo_admin
+/drobo_exporter
+/Drobo Admin.app/
+/out/
+.DS_Store

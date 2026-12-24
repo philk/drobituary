@@ -1,0 +1,36 @@
+namespace drobo
+
+priv fn titles(code: u64, stage: u64 = 0) -> str {
+    let out: Vec<str> = []
+    for m in (Status { code, stage }).messages() { out.push(m.title.clone()) }
+    std.text.join(out, "; ")
+}
+
+test "status document" {
+    let s = Status.parse(std.bytes.of_str(Practice.new().status_xml()))?
+    assert s.serial == "0db0fakeserial0" && s.name == "Drobo-FS" && s.firmware.starts_with("1.2.7")
+    assert s.bays.len() == 5 && s.drives() == 4
+    assert s.bays[0].bytes == 2_000_398_934_016 && s.bays[0].number == 1
+    assert s.bays[4].state().title == "Empty"
+    assert s.fullness() / 100 == 57
+    let other = try Status.parse(std.bytes.of_str("<html></html>"))
+    assert other is .Err(_)
+}
+
+test "status codes seen on real devices" {
+    assert titles(0x8000) == "Healthy" && titles(0x18000) == "Healthy"
+    assert titles(0x8004) == "Running low on space"
+    assert titles(0x8006) == "Almost out of space"
+    assert titles(0x8010) == "A drive has failed"
+    assert titles(0x8240) == "Rebuilding data protection"
+    assert titles(0x8046) == "Almost out of space; Your data isn't protected"
+    assert titles(0x8000, 7) == "Checking the file system"
+    assert (Status { code: 0x8240 }).busy() && !(Status { code: 0x8000 }).busy()
+}
+
+test "sizes" {
+    assert size_text(2_000_398_934_016) == "2 TB"
+    assert size_text(5_429_000_000_000) == "5.42 TB"
+    assert size_text(512_000_000_000) == "512 GB"
+    assert size_text(0) == "0 GB"
+}

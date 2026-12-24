@@ -1,0 +1,28 @@
+namespace drobo
+
+test "xml keeps fields the app doesn't know" {
+    let src = "<DRINASConfig><DRINasAdminConfig><UserName>phil &amp; co</UserName><Mystery a=\"1\">x</Mystery><Empty/></DRINasAdminConfig></DRINASConfig>"
+    let doc = Node.parse(std.bytes.of_str(src))?
+    let admin = doc.deep("DRINasAdminConfig") ?? Node { name: "missing" }
+    assert admin.value("UserName") == "phil & co"
+    admin.set("UserName", "a<b")
+    admin.set_flag("New", true)
+    assert admin.render() == "<DRINasAdminConfig><UserName>a&lt;b</UserName><Mystery a=\"1\">x</Mystery><Empty></Empty><New>1</New></DRINasAdminConfig>"
+}
+
+test "xml stops at the trailing nul and drops layout whitespace" {
+    let raw = std.bytes.of_str("<?xml version=\"1.0\"?>\n<a>\n  <b> 7 </b>\n</a>")
+    raw.push(0)
+    raw.push(255)
+    let doc = Node.parse(raw)?
+    assert doc.kids.len() == 1
+    assert doc.kids[0].number("b") == 7
+    assert doc.kids[0].text == ""
+}
+
+test "xml refuses broken documents" {
+    for bad in ["<a><b></a></b>", "<a>", "</a>", "<a b></a>"] {
+        let read = try Node.parse(std.bytes.of_str(bad))
+        assert read is .Err(_)
+    }
+}

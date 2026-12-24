@@ -1,0 +1,40 @@
+/// The menu bar item: how the Drobo is, at a glance. The native part is in `menubar.m`.
+namespace drobo_admin
+
+extern service Menu {
+    fn open() = "drobo_menu_open";
+    fn show(tone: i32, text: [u8]) = "drobo_menu_show";
+    fn pick() -> i32 = "drobo_menu_pick";
+    fn windowed(yes: i32) = "drobo_menu_windowed";
+    fn front() = "drobo_menu_front";
+    fn close() = "drobo_menu_close";
+}
+
+/// What `Menu.pick` returns.
+const PICK_OPEN: i32 = 1
+const PICK_CHECK: i32 = 2
+const PICK_QUIT: i32 = 3
+
+/// The menu's first lines, the most important one on top.
+pub fn menu_lines(w: drobo.Watch, address: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(s) = w.status else {
+        out.push(if address.len() == 0 { "No Drobo yet" } else if w.misses == 0 { "Looking for the Drobo…" } else { "The Drobo at $address doesn't answer" })
+        return out
+    }
+    let name = if s.name.len() > 0 { s.name.clone() } else { "Drobo" }
+    if w.problems.len() == 0 { out.push("$name: Healthy") }
+    for p in w.problems { out.push(if out.len() == 0 { "$name: ${p.title}" } else { p.title.clone() }) }
+    if s.total > 0 { out.push("${drobo.size_text(s.used)} of ${drobo.size_text(s.total)} used (${s.fullness() / 100}%)") }
+    out
+}
+
+pub fn tone_number(t: drobo.Tone) -> i32 {
+    match t {
+        .Good => 0
+        .Busy => 1
+        .Warning => 2
+        .Bad => 3
+        .Quiet => 4
+    }
+}
