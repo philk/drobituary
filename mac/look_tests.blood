@@ -1,5 +1,5 @@
 /// The drawn Drobo's lights do what the real ones do.
-namespace drobo_admin
+namespace drobituary
 
 test "a bay's light says what the bay needs" {
     let lamp_for: Vec<(u64, str)> = [(3, "Steady Tone.Good"), (4, "Blinking Tone.Warning"), (2, "Steady Tone.Warning"), (1, "Blinking Tone.Bad"), (0x86, "Blinking Tone.Bad"), (0x81, "Blinking Tone.Bad"), (0x80, "Off")]

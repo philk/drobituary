@@ -1,8 +1,10 @@
 /// A menu bar item that watches a Drobo FS, and a window for looking after it. `--practice` starts them with
 /// a pretend Drobo inside.
-namespace drobo_admin
+namespace drobituary
 
-const APP_FOLDER: str = "Library/Application Support/Drobo Admin"
+const APP_FOLDER: str = "Library/Application Support/Drobituary"
+/// Where settings were kept when the app was called Drobo Admin.
+const OLD_APP_FOLDER: str = "Library/Application Support/Drobo Admin"
 
 @derive(Copy, Eq)
 enum Win { Main }
@@ -12,14 +14,22 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.contains("--practice") { return practise() }
         if args.len() > 0 {
-            std.sys.Stdio.eprintln("Usage: drobo-admin [--practice]")
+            std.sys.Stdio.eprintln("Usage: drobituary [--practice]")
             return 2
         }
         let home = std.sys.Env.var("HOME") ?? ""
         let folder = "$home/$APP_FOLDER"
+        move_in("$home/$OLD_APP_FOLDER", folder)
         let state = State { downloads: "$home/Downloads", address: kept(folder, "address"), hook: kept(folder, "webhook") }
         run(move state, folder)
     }
+}
+
+/// Moves the settings from the app's old folder, unless the new one is already there. If it can't, the app starts
+/// without them and the old folder stays as it was.
+fn move_in(old: str, folder: str) needs { std.sys.Fs } {
+    let wanted = (std.sys.Fs.exists(old) catch { _ => false }) && !(std.sys.Fs.exists(folder) catch { _ => true })
+    if wanted { let _ = try std.sys.Fs.rename(old, folder) }
 }
 
 priv fn kept(folder: str, name: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("$folder/$name") catch { _ => "" }).trim().clone() }
@@ -124,7 +134,7 @@ priv fn live(move state: State, folder: str, jobs: std.sync.Channel<drobo.Job>, 
         r.set_idle_wait_ms(if s.busy.len() > 0 { 50 } else { 500 })
         let on = r.next(mut s, { s, mut sh =>
             if s.shown {
-                sh.window(.Main, "Drobo Admin", 900.0, 720.0)
+                sh.window(.Main, "Drobituary", 900.0, 720.0)
                 sh.on_close(.Hidden)
             }
         }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut _cmds => update(mut s, move msg, jobs, orders) })

@@ -1,5 +1,5 @@
 /// The parts the pages are made of: colours, cards, switches, lights and the picture of the Drobo.
-namespace drobo_admin
+namespace drobituary
 
 const THEME: ui.tokens.Theme = .Dark
 

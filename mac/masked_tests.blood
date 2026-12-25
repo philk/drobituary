@@ -1,4 +1,4 @@
-namespace drobo_admin
+namespace drobituary
 
 /// Selects the characters from `a` to `b` and does something to them.
 priv fn change(mut m: Masked, a: u64, b: u64, operation: ui.FieldOperation, text: str = "") {

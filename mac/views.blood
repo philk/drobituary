@@ -1,5 +1,5 @@
 /// Draws the window. Everything here only reads `State`; what a click does is in `app.blood`.
-namespace drobo_admin
+namespace drobituary
 
 const SIDEBAR: f32 = 190.0
 const CONTENT: f32 = 640.0
@@ -99,7 +99,7 @@ priv fn connect_cards(s: State, mut v: ui.View<Msg>) {
     v.row("top", ui.Box { h: .Hug, gap: 20.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v =>
         emblem(mut v, "emblem", s.busy.len() > 0)
         v.col("words", ui.Box.col(4.0)) { mut v =>
-            v.text("title", "Drobo Admin", v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_BOLD), color: .Some(ui.Theme.dark().text) }))
+            v.text("title", "Drobituary", v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_BOLD), color: .Some(ui.Theme.dark().text) }))
             note(mut v, "line", "Looks after your Drobo FS.")
         }
     }
@@ -447,7 +447,7 @@ priv fn user_row(name: str, i: u64, mut v: ui.View<Msg>) {
 priv fn notifications_page(s: State, mut v: ui.View<Msg>) {
     let typed = s.hook_typed.trim()
     card(mut v, "hook", "paperplane.fill", "Webhook") { mut v =>
-        note(mut v, "about", "Drobo Admin posts a message to this address when something goes wrong with the Drobo, and another when it's over. It has to be running, but its window can be closed.")
+        note(mut v, "about", "Drobituary posts a message to this address when something goes wrong with the Drobo, and another when it's over. It has to be running, but its window can be closed.")
         entry(mut v, "url", "Webhook address", s.hook_typed, .Webhook)
         if typed.len() > 0 && drobo.hook_problem(typed) is .None {
             note(mut v, "style", match drobo.hook_style(typed) {

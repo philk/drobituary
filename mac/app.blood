@@ -1,5 +1,5 @@
 /// What the window knows and what happens when something is clicked, typed or heard from the Drobo.
-namespace drobo_admin
+namespace drobituary
 
 @derive(Copy, Eq, Show)
 pub enum Page { Overview, General, Network, Admin, Shares, Notifications, Tools }

@@ -1,5 +1,5 @@
 /// A password field. It shows a dot for every character and keeps the password itself out of the window.
-namespace drobo_admin
+namespace drobituary
 
 const DOT: str = "•"
 

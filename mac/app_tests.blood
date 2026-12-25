@@ -1,5 +1,5 @@
 /// The window, driven by clicks and typing but without a network.
-namespace drobo_admin
+namespace drobituary
 
 /// The state right after connecting to a practice Drobo.
 priv fn online() -> State fails { drobo.BadXml } {

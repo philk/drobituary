@@ -1,5 +1,5 @@
 /// The menu bar item: how the Drobo is, at a glance. The native part is in `menubar.m`.
-namespace drobo_admin
+namespace drobituary
 
 extern service Menu {
     fn open() = "drobo_menu_open";

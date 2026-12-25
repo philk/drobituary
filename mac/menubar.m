@@ -83,7 +83,7 @@ void drobo_menu_open(void) {
     menu = [DroboMenu new];
     menu.picks = [NSMutableArray new];
     menu.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    menu.item.autosaveName = @"DroboAdmin";
+    menu.item.autosaveName = @"Drobituary";
     menu.item.menu = [NSMenu new];
     // Without this, nothing outside this process can see or use the menu bar item.
     [NSApp finishLaunching];
@@ -109,10 +109,10 @@ void drobo_menu_show(int32_t tone, const uint8_t *text, uint64_t len) {
             [m addItem:it];
         }
         [m addItem:NSMenuItem.separatorItem];
-        [m addItem:choice(@"Open Drobo Admin…", PickOpen, @"macwindow")];
+        [m addItem:choice(@"Open Drobituary…", PickOpen, @"macwindow")];
         [m addItem:choice(@"Check Now", PickCheck, @"arrow.clockwise")];
         [m addItem:NSMenuItem.separatorItem];
-        [m addItem:choice(@"Quit Drobo Admin", PickQuit, @"power")];
+        [m addItem:choice(@"Quit Drobituary", PickQuit, @"power")];
     }
 }
 

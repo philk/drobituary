@@ -6,8 +6,8 @@
 *.exp
 *.o
 *.obj
-/drobo_admin
+/drobituary
 /drobo_exporter
-/Drobo Admin.app/
+/Drobituary.app/
 /out/
 .DS_Store

@@ -1,4 +1,4 @@
-/// A stand-in Drobo FS that answers on this computer. The tests talk to it, and so does `drobo-admin --practice`.
+/// A stand-in Drobo FS that answers on this computer. The tests talk to it, and so does `drobituary --practice`.
 /// Its answers have the shape a real FS with firmware 1.2.7 gives. How it takes changes is still a guess.
 namespace drobo
 

@@ -1,8 +1,11 @@
-# Drobo Admin
+# Drobituary
 
-Looks after a Drobo FS now that Drobo Dashboard is on its way out. Written in Blood. There are two programs:
+*Drobo is survived by your Drobo.*
 
-- **Drobo Admin**, a Mac app. It sits in the menu bar, shows how the Drobo is, and has a window for the settings.
+A Mac app and a Prometheus exporter that look after a Drobo FS, now that the company is gone and Drobo Dashboard is on
+its way out. Written in [Blood](https://github.com/anomalyco/blood). There are two programs:
+
+- **Drobituary**, a Mac app. It sits in the menu bar, shows how the Drobo is, and has a window for the settings.
 - **drobo_exporter**, a daemon for Linux. It answers Prometheus on `/metrics`.
 
 Either one can send alerts to a webhook.
@@ -23,8 +26,8 @@ If the Drobo refuses changes, disconnect and connect again with "Sign in as the 
 
 ## The Mac app
 
-    ./make-app.sh                                      # builds "Drobo Admin.app"
-    open -n "Drobo Admin.app" --args --practice        # tries everything on a pretend Drobo
+    ./make-app.sh                                    # builds "Drobituary.app"
+    open -n "Drobituary.app" --args --practice        # tries everything on a pretend Drobo
 
 It needs an Apple silicon Mac with macOS 15 or later. Building needs Blood 0.0.21 and Clang. The first time you connect,
 macOS asks whether the app may use the local network. Allow it.
@@ -134,7 +137,7 @@ The Drobo's protocol isn't encrypted. Passwords are only scrambled with a key ma
 anyone on the network could read them. Don't reuse a password you care about, and don't make the Drobo
 reachable from the internet. Both programs only connect to private addresses.
 
-The app keeps the Drobo's address and the webhook in `~/Library/Application Support/Drobo Admin`, readable only by
+The app keeps the Drobo's address and the webhook in `~/Library/Application Support/Drobituary`, readable only by
 you, and never stores a password. Anyone who can reach the daemon's port can read the metrics, including the serial
 number.
 
@@ -169,3 +172,11 @@ the app tries port 5000 on each address near the Mac's. Typing the address alway
 
 The Drobo-Dashboard-REBORN, OpenDroboProject and drobo-dashboard projects on GitHub documented much of the
 protocol. Only facts were taken from them, no code.
+
+## License
+
+[Apache 2.0](LICENSE). The programs are built with Blood and its packages, which have their own licenses: see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+Drobituary isn't made or endorsed by Drobo, Inc., StorCentric or whoever owns the Drobo name now. It's used here only to
+say what this works with.

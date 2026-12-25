@@ -1,8 +1,8 @@
 /// The Mac app: a menu bar item and a window.
 Package {
-    name: "drobo_admin"
+    name: "drobituary"
     version: "0.3.0"
-    entry: "drobo_admin.main"
+    entry: "drobituary.main"
     deps: [
         Dep { name: "drobo" }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }

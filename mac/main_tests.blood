@@ -1,0 +1,24 @@
+/// Settings survive the app's change of name.
+namespace drobituary
+
+test "settings move from the old folder once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let old = t.join("Drobo Admin")?
+        let folder = t.join("Drobituary")?
+        move_in(old, folder)
+        assert !std.sys.Fs.exists(folder)?
+
+        write_private(old, "address", "192.168.1.40")?
+        move_in(old, folder)
+        assert std.sys.Fs.read_text("$folder/address")? == "192.168.1.40"
+        assert !std.sys.Fs.exists(old)?
+
+        // Settings already in the new folder win.
+        write_private(old, "address", "192.168.1.50")?
+        move_in(old, folder)
+        assert std.sys.Fs.read_text("$folder/address")? == "192.168.1.40"
+        assert std.sys.Fs.read_text("$old/address")? == "192.168.1.50"
+    }
+}
