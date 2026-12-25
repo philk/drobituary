@@ -23,6 +23,8 @@ pub struct Practice {
     /// End the session after this command, once it's been answered.
     pub leave_after: Vec<u8> = []
     pub sessions: u64 = 0
+    /// How many sessions are over, counted once the connection is closed.
+    pub ended: u64 = 0
     /// Bays that differ from a healthy drive: the bay's index and its state code.
     pub bays: Vec<(u64, u64)> = []
 }
@@ -185,7 +187,10 @@ pub fn run_practice(status: std.os.Fd, commands: std.os.Fd, drobo: Mutex<Practic
                 .Err(_) => {}
             }
         }
-        if !keep { drop_fd(std.mem.replace(mut client, .None)) }
+        if !keep {
+            drop_fd(std.mem.replace(mut client, .None))
+            Mutex.with(drobo, { mut p => p.ended += 1 })
+        }
         if push {
             for i in 0..feeds.len() { push_status(feeds.items[i], drobo) }
         }

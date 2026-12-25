@@ -2,7 +2,8 @@
 namespace drobo
 
 /// Connects to a practice Drobo in the state `start` and does the jobs. Returns the state it ends in and
-/// the news as short lines, each "kind: text".
+/// the news as short lines, each "kind: text". After a command that makes the practice Drobo leave, the next job
+/// waits until it has. Otherwise the job might be sent in the moment before the connection closes.
 priv fn play(move start: Practice, who: Credentials, move todo: Vec<Job>) -> (Practice, Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
     let lines: Vec<str> = []
     let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -10,17 +11,24 @@ priv fn play(move start: Practice, who: Credentials, move todo: Vec<Job>) -> (Pr
     let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move b)
     let address = Address { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), status_port: std.sys.Net.local_port(a)?, command_port: std.sys.Net.local_port(b)? }
+    let leave_after = start.leave_after.clone()
     let drobo = Mutex.new(move start)
     let stop = Atomic.new(false)
     let jobs = std.sync.Channel.new<Job>(0)
     let news = std.sync.Channel.new<News>(0)
     let _ = jobs.send(.Connect { address, who: who.clone() })
-    for j in move todo { let _ = jobs.send(move j) }
-    let _ = jobs.send(.Disconnect)
-    jobs.close()
     scope {
         let server = fork { run_practice(a, b, drobo, stop) }
-        run_worker(jobs, news)
+        let worker = fork { run_worker(jobs, news) }
+        let leaves: u64 = 0
+        for j in move todo {
+            if j is .Run { command } && leave_after.contains(command.byte()) { leaves += 1 }
+            let _ = jobs.send(move j)
+            if leaves > 0 { wait_for_end(drobo, leaves) }
+        }
+        let _ = jobs.send(.Disconnect)
+        jobs.close()
+        std.tasks.Task.join_ok(move worker)
         stop.store(true, .Release)
         std.tasks.Task.join_ok(move server)
     }
@@ -29,6 +37,14 @@ priv fn play(move start: Practice, who: Credentials, move todo: Vec<Job>) -> (Pr
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move news)
     (Mutex.into_inner(move drobo), move lines)
+}
+
+/// Waits until `n` sessions are over, but no longer than about ten seconds.
+priv fn wait_for_end(drobo: Mutex<Practice>, n: u64) needs { std.sys.Clock } {
+    for _ in 0..5000u64 {
+        if Mutex.with(drobo, { mut p => p.ended }) >= n { return }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
 }
 
 priv fn line(n: News) -> str {
