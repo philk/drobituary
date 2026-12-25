@@ -10,6 +10,8 @@ its way out. Written in [Blood](https://github.com/anomalyco/blood). There are t
 
 Either one can send alerts to a webhook.
 
+**This is fully vibe coded.** Your mileage may vary.
+
 ![The Status page: the front of the Drobo with its lights, and how much space is free](docs/status.png)
 
 | Shares and users | Tools | In the menu bar |
