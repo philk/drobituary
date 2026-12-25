@@ -10,6 +10,33 @@ its way out. Written in [Blood](https://github.com/anomalyco/blood). There are t
 
 Either one can send alerts to a webhook.
 
+![The Status page: the front of the Drobo with its lights, and how much space is free](docs/status.png)
+
+| Shares and users | Tools | In the menu bar |
+|---|---|---|
+| ![The Shares and users page](docs/shares.png) | ![The Tools page](docs/tools.png) | ![The menu, with the Drobo's health and space at the top](docs/menu.png) |
+
+The pictures show the pretend Drobo that comes with the app.
+
+## Only tested on a Drobo FS
+
+The one Drobo this has been tried on is a Drobo FS. Other network models, such as the 5N, may speak a similar protocol, but
+nobody has tried them with this. Models that connect by USB, FireWire or Thunderbolt won't work.
+
+**Pull requests for other Drobos are welcome.** Start with `drobo/status.blood` and `drobo/protocol.blood`, and say which model
+and firmware you tried it on. If you'd rather not write code, open an issue with what your Drobo sends when you connect:
+`nc <its address> 5000`, then Ctrl-C. Take the serial number out first, because passwords are scrambled with it.
+
+## Download
+
+The [latest release](https://github.com/philk/drobituary/releases/latest) has:
+
+- **The Mac app**, for Apple silicon and macOS 15 or later. It isn't notarized by Apple, so macOS blocks it the first time.
+  Try to open it, then go to System Settings > Privacy & Security and choose Open Anyway.
+- **drobo_exporter for Linux**, for Intel and AMD (`amd64`) or ARM (`arm64`), with its systemd unit and alerting rules.
+
+`SHA256SUMS.txt` has the checksums.
+
 ## What has been tried on a real Drobo
 
 Tried on a Drobo FS with firmware 1.2.7: connecting, reading every setting, the status and the monitoring.
@@ -73,8 +100,8 @@ With Docker:
     docker build -t drobo-exporter .
     docker run -d --name drobo-exporter --restart unless-stopped -p 9750:9750 -e DROBO_ADDRESS=192.168.1.40 drobo-exporter
 
-Without, take the program out of the build and run it with systemd. It's one file and needs only `curl`, for the
-webhook:
+Without, use the program from a [release](https://github.com/philk/drobituary/releases/latest), or take it out of the
+build like this, and run it with systemd. It's one file and needs only `curl`, for the webhook:
 
     docker build --target program --output out .
     sudo install out/drobo_exporter /usr/local/bin/
@@ -122,9 +149,20 @@ An alert goes out when a problem starts and when it's over, and when the Drobo h
 If sending fails, it's tried again with every look for about an hour. Slack and Discord addresses get a message in
 their own form. Anything else gets JSON:
 
-    {"event": "started", "problem": "a_drive_has_failed", "severity": "critical",
-     "title": "A drive has failed", "detail": "…", "text": "Drobo-FS: A drive has failed. …",
-     "drobo": {"name": "Drobo-FS", "serial": "…"}}
+```json
+{
+  "event": "started",
+  "problem": "a_drive_has_failed",
+  "severity": "critical",
+  "title": "A drive has failed",
+  "detail": "Replace the drive whose light is blinking red.",
+  "text": "Drobo-FS: A drive has failed. Replace the drive whose light is blinking red.",
+  "drobo": {
+    "name": "Drobo-FS",
+    "serial": "0db123456789"
+  }
+}
+```
 
 `event` is `started`, `cleared` or `test`. `severity` is `critical`, `warning` or `info`.
 
@@ -167,6 +205,11 @@ the app tries port 5000 on each address near the Mac's. Typing the address alway
 | `drobo/` | everything about the Drobo: protocol, settings, monitoring, webhook, the pretend Drobo |
 | `mac/` | the app. `menubar.m` is the only part that isn't Blood |
 | `exporter/` | the daemon |
+
+GitHub Actions checks, tests and builds everything on each push and pull request. To publish a release, set the version in
+`mac/package.blood`, commit, and push a tag that matches it:
+
+    git tag v0.3.0 && git push origin v0.3.0
 
 ## Thanks
 

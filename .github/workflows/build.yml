@@ -1,0 +1,116 @@
+# Checks, tests and builds everything. A tag such as v0.3.0 also publishes a release.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  mac:
+    name: Mac app
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: A tag must match the app's version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' mac/package.blood)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::The tag is $GITHUB_REF_NAME but mac/package.blood says $version"; exit 1; }
+      - name: Install Blood
+        run: |
+          # The Dockerfile says which version.
+          version=$(sed -n 's/^ARG BLOOD=//p' Dockerfile)
+          base="https://github.com/anomalyco/blood/releases/download/v$version"
+          archive="blood-$version-macos-arm64.tar.gz"
+          mkdir "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -O "$base/$archive" -O "$base/SHA256SUMS.txt"
+          grep "  $archive\$" SHA256SUMS.txt | shasum -a 256 -c -
+          tar -xzf "$archive" -C blood
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      - run: ./make-app.sh
+      - name: Pack
+        run: |
+          mkdir -p dist/Drobituary/Blood
+          cp -R Drobituary.app dist/Drobituary/
+          cp LICENSE THIRD-PARTY-NOTICES.md dist/Drobituary/
+          cp "$RUNNER_TEMP"/blood/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} dist/Drobituary/Blood/
+          codesign --verify --strict dist/Drobituary/Drobituary.app
+          ditto -c -k --keepParent dist/Drobituary Drobituary-mac-arm64.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac
+          path: Drobituary-mac-arm64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: Linux daemon (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test and build
+        run: docker build --target program --output out .
+      - name: Pack
+        env:
+          NAME: drobo_exporter-linux-${{ matrix.arch }}
+        run: |
+          mkdir -p "$NAME/Blood"
+          cp out/drobo_exporter exporter/drobo_exporter.service exporter/alerts.yml LICENSE THIRD-PARTY-NOTICES.md "$NAME/"
+          version=$(sed -n 's/^ARG BLOOD=//p' Dockerfile)
+          for file in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+            curl -fsSL --retry 3 -o "$NAME/Blood/$file" "https://raw.githubusercontent.com/anomalyco/blood/v$version/$file"
+          done
+          tar -czf "$NAME.tar.gz" "$NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: drobo_exporter-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish the release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [mac, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Drobituary ${GITHUB_REF_NAME#v}" --generate-notes -- *
